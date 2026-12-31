@@ -1,6 +1,12 @@
 # Personal data created at runtime (never commit: conversations, notes, memory)
 chaos_data.db
 chaos_data.db-*
+chaos_vault.db
+chaos_vault.db-*
+chaos_gestures.json
+.chaos_session
+*.chaos
+window/
 conversation_history.json
 chaos_memory.json
 chaos_todo.json
@@ -14,6 +20,10 @@ build/
 dist/
 *.exe
 *.mp4
+
+# Optional gesture setup (downloaded, see README)
+.gesture-venv/
+models/
 
 # Python
 __pycache__/

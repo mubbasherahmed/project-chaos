@@ -45,15 +45,16 @@ ollama_api_url = "http://localhost:11434/api/chat"
 ollama_model = "llama3.2" # Switched to faster, reliable model
 ollama_vision_model = "llava"  # Vision model for screen analysis
 
-# ==================== OFFLINE / LOCAL-ONLY SETTINGS ====================
-# NFR-03: CHAOS never sends user data over the internet.
+# ==================== LOCAL-ONLY SETTINGS ====================
+# NFR-03: CHAOS never sends user data over the internet unless the user allows it.
 #   - Speech-to-text: faster-whisper, running on this PC
 #   - Text-to-speech: Windows SAPI voices installed on this PC
 #   - LLM / vision:   Ollama on localhost
-# Features that can only work online (weather, news, Wikipedia, web search,
-# WhatsApp Web, speed test, public IP) are refused while OFFLINE_MODE is True.
-OFFLINE_MODE = True
-OFFLINE_BLOCK_MESSAGE = "That needs the internet, and I'm running in offline mode, so I can't do that."
+# Internet access is off by default (SRS-FR-26). Features that only work online (weather, news,
+# Wikipedia, web search, WhatsApp Web, speed test, public IP) ask first, each time:
+# allow once, switch internet access on, or stay offline.
+OFFLINE_MODE = True   # follows the 'internet_access' setting; load_preferences() sets it
+OFFLINE_BLOCK_MESSAGE = "That needs the internet. I stayed offline and sent nothing."
 
 # Local speech recognition (faster-whisper). Multilingual models, sizes on disk:
 #   "tiny" ~75 MB (fastest), "base" ~145 MB (default), "small" ~485 MB (more accurate)
@@ -64,12 +65,38 @@ WHISPER_COMPUTE_TYPE = "int8"   # use "float16" with WHISPER_DEVICE = "cuda"
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
+# The desktop app sets this to a function that shows the permission window and waits for the
+# answer: 'once', 'enable' or 'offline'. Without it (console version) the answer is always no.
+internet_prompt = None
+
 def online_allowed(feature):
-    """Return True if an internet-only feature may run. Logs and refuses it in offline mode."""
-    if OFFLINE_MODE:
-        print(f"[Offline mode] Blocked internet feature: {feature}")
-        return False
-    return True
+    """True if an internet-only feature may run now. Asks the user while internet access is off."""
+    if not OFFLINE_MODE:
+        return True
+    answer = internet_prompt(feature) if internet_prompt else 'offline'
+    if answer == 'enable':
+        set_internet(True)
+    print(f"[Internet] {feature}: {'allowed once' if answer == 'once' else 'access switched on' if answer == 'enable' else 'refused, nothing was sent'}")
+    return answer in ('once', 'enable')
+
+def set_internet(on):
+    global OFFLINE_MODE
+    OFFLINE_MODE = not on
+    setting_set("internet_access", bool(on))
+    ui("internet", bool(on))
+    print(f"[Internet] Access is {'on' if on else 'off'}")
+
+# The desktop app also sets this: it shows windows, locks the session and refreshes the screens.
+ui_hook = None
+
+def ui(kind, data=None):
+    """Tell the desktop app something. Returns its answer, or None in the console version."""
+    if ui_hook:
+        try:
+            return ui_hook(kind, data)
+        except Exception as e:
+            print(f"[UI error: {e}]")
+    return None
 
 def open_website(url, feature):
     """Open a website in the browser, unless offline mode blocks it. Returns True if opened."""
@@ -79,12 +106,12 @@ def open_website(url, feature):
     return True
 
 # ==================== LOCAL DATABASE (FR-04, NFR-05) ====================
-# One SQLite file next to CHAOS.py holds everything CHAOS remembers across sessions:
-# conversation history, notes, remembered facts, to-dos, reminders, habits, user
-# preferences and performance metrics. Every write is committed immediately with
-# synchronous=FULL, so an unexpected shutdown loses nothing that was already said.
-import sqlite3
+# chaos_vault.py keeps everything CHAOS remembers in one SQLite file, chaos_vault.db (7 tables,
+# SRS Section 6). Every write is committed immediately with synchronous=FULL.
 import shutil
+import chaos_commands
+import chaos_tools
+from chaos_vault import Vault
 
 # RES_DIR: files shipped with CHAOS (OCR script, bundled Whisper model).
 # APP_DIR: where the user's data lives. Next to CHAOS.py when run as a script;
@@ -95,165 +122,56 @@ if getattr(sys, 'frozen', False):
 else:
     RES_DIR = os.path.dirname(os.path.abspath(__file__))
     APP_DIR = RES_DIR
+APP_DIR = os.environ.get('CHAOS_DATA_DIR') or APP_DIR  # testing: keep a separate data folder
 os.makedirs(APP_DIR, exist_ok=True)
-DB_PATH = os.path.join(APP_DIR, "chaos_data.db")
-_db_conn = None
-_db_lock = threading.RLock()
+DB_PATH = os.path.join(APP_DIR, "chaos_vault.db")
+_vault = None
+_vault_lock = threading.Lock()
+raw_query = ""  # the current command with the user's own capital letters
 
-DB_SCHEMA = """
-CREATE TABLE IF NOT EXISTS conversations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL,
-    role TEXT NOT NULL,          -- 'user' or 'assistant'
-    content TEXT NOT NULL,
-    language TEXT
-);
-CREATE TABLE IF NOT EXISTS notes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL,
-    content TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS store (   -- JSON documents: memory, todos, reminders, habits, llm_context
-    name TEXT PRIMARY KEY,
-    data TEXT NOT NULL,
-    updated TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS metrics (  -- response times and RAM use, for NFR-01/02/04
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL,
-    name TEXT NOT NULL,
-    value REAL NOT NULL
-);
-"""
-
-def _now():
-    return datetime.datetime.now().isoformat(timespec='seconds')
+def vault():
+    """The database, opened (and on first use created and filled from older versions) when needed."""
+    global _vault
+    if _vault is None:
+        with _vault_lock:
+            if _vault is None:
+                _vault = Vault(APP_DIR)
+    return _vault
 
 def get_db():
-    """Open (and on first use create + migrate) the local database."""
-    global _db_conn
-    with _db_lock:
-        if _db_conn is None:
-            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=FULL")
-            conn.executescript(DB_SCHEMA)
-            conn.commit()
-            _db_conn = conn
-            migrate_legacy_files()
-        return _db_conn
+    return vault().conn
 
-def db_write(sql, params=()):
-    """Run one write statement and commit it straight away."""
-    with _db_lock:
-        conn = get_db()
-        conn.execute(sql, params)
-        conn.commit()
-
-def db_read(sql, params=()):
-    with _db_lock:
-        return get_db().execute(sql, params).fetchall()
-
-def store_load(name, default):
-    """Load a JSON document saved with store_save()."""
-    rows = db_read("SELECT data FROM store WHERE name = ?", (name,))
-    if not rows:
-        return default
-    try:
-        return json.loads(rows[0][0])
-    except ValueError:
-        return default
-
-def store_save(name, data):
-    db_write("INSERT INTO store (name, data, updated) VALUES (?, ?, ?) "
-             "ON CONFLICT(name) DO UPDATE SET data = excluded.data, updated = excluded.updated",
-             (name, json.dumps(data, ensure_ascii=False), _now()))
+def workspace():
+    """The only folder CHAOS may create, read, rename or delete files in."""
+    path = os.path.join(APP_DIR, "workspace")
+    os.makedirs(path, exist_ok=True)
+    return path
 
 def setting_get(key, default=None):
-    rows = db_read("SELECT value FROM settings WHERE key = ?", (key,))
-    return json.loads(rows[0][0]) if rows else default
+    return vault().get(key, default)
 
 def setting_set(key, value):
-    db_write("INSERT INTO settings (key, value) VALUES (?, ?) "
-             "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, json.dumps(value)))
+    vault().set(key, value)
 
-def log_conversation(role, content, language=None):
+def log_conversation(role, content, language=None, latency=None):
     """Save one line of the conversation (called for every user command and every reply)."""
     if not content:
         return
     try:
-        db_write("INSERT INTO conversations (timestamp, role, content, language) VALUES (?, ?, ?, ?)",
-                 (_now(), role, str(content), language))
+        vault().add_message(role, content, language, None if latency is None else round(latency * 1000))
     except Exception as e:
         print(f"[Database error saving conversation: {e}]")
 
 def record_metric(name, value):
     try:
-        db_write("INSERT INTO metrics (timestamp, name, value) VALUES (?, ?, ?)", (_now(), name, float(value)))
+        vault().add_metric(name, value)
     except Exception as e:
         print(f"[Database error saving metric: {e}]")
 
-def migrate_legacy_files():
-    """One-time import of the JSON/text files older CHAOS versions used, into the database.
-    The originals are moved to backup/legacy_data/ afterwards."""
-    if db_read("SELECT 1 FROM settings WHERE key = 'legacy_migrated'"):
-        return
-    legacy_dir = os.path.join(APP_DIR, "backup", "legacy_data")
-    migrated = []
-
-    def read_json(filename):
-        path = os.path.join(APP_DIR, filename)
-        if not os.path.exists(path):
-            return None, path
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                return json.load(f), path
-        except Exception as e:
-            print(f"[Migration] Skipped {filename}: {e}")
-            return None, None
-
-    with _db_lock:
-        conn = _db_conn
-        history, path = read_json("conversation_history.json")
-        if isinstance(history, list):
-            stamp = datetime.datetime.fromtimestamp(os.path.getmtime(path)).isoformat(timespec='seconds')
-            conn.executemany(
-                "INSERT INTO conversations (timestamp, role, content, language) VALUES (?, ?, ?, NULL)",
-                [(stamp, m['role'], m['content']) for m in history
-                 if isinstance(m, dict) and m.get('role') in ('user', 'assistant') and m.get('content')])
-            migrated.append(path)
-        for filename, name in (("chaos_memory.json", "memory"), ("chaos_todo.json", "todos"),
-                               ("chaos_reminders.json", "reminders"), ("chaos_habits.json", "habits")):
-            data, path = read_json(filename)
-            if data is not None:
-                conn.execute("INSERT OR REPLACE INTO store (name, data, updated) VALUES (?, ?, ?)",
-                             (name, json.dumps(data, ensure_ascii=False), _now()))
-                migrated.append(path)
-        notes_path = os.path.join(APP_DIR, "workspace", "notes.txt")
-        if os.path.exists(notes_path):
-            with open(notes_path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    match = re.match(r'\[(.+?)\]\s*(.*)', line.strip())
-                    if match and match.group(2):
-                        conn.execute("INSERT INTO notes (timestamp, content) VALUES (?, ?)",
-                                     (match.group(1).replace(' ', 'T'), match.group(2)))
-            migrated.append(notes_path)
-        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('legacy_migrated', 'true')")
-        conn.commit()
-
-    for path in migrated:
-        try:
-            os.makedirs(legacy_dir, exist_ok=True)
-            shutil.move(path, os.path.join(legacy_dir, os.path.basename(path)))
-        except OSError as e:
-            print(f"[Migration] Couldn't move {path}: {e}")
-    if migrated:
-        print(f"[Database] Imported {len(migrated)} old data file(s) into chaos_data.db "
-              f"(originals moved to backup/legacy_data)")
+def clear_conversations():
+    vault().clear_history()
+    conversation_context.clear()
+    print("[Privacy] Conversation history erased")
 
 # Initialize pygame mixer for audio playback
 pygame.mixer.init()
@@ -485,6 +403,18 @@ def pick_sapi_voice(sapi_voice, gender):
             fallback = fallback or token
     return fallback
 
+def play_audio(path):
+    """Play a sound file until it ends or the user interrupts (checked every 50 ms)."""
+    pygame.mixer.music.load(path)
+    if not interrupt_flag:
+        pygame.mixer.music.play()
+    while pygame.mixer.music.get_busy():
+        if interrupt_flag:
+            pygame.mixer.music.stop()
+            break
+        time.sleep(0.05)
+    pygame.mixer.music.unload()
+
 def synthesize_local_speech(text, output_file):
     """Render text to a WAV file with a Windows SAPI voice. Runs entirely on this PC."""
     import comtypes
@@ -507,9 +437,48 @@ def synthesize_local_speech(text, output_file):
     finally:
         comtypes.CoUninitialize()
 
+# Optional neural voices (P-FR-24). Off by default, because Microsoft's Edge-TTS service gets the
+# text of every reply. They are used only while the user has both this setting and internet access on.
+neural_voices = False
+_NEURAL_ALIASES = {"en-US-DavisNeural": "en-US-AndrewNeural", "en-US-TonyNeural": "en-US-BrianNeural",
+                   "en-US-JasonNeural": "en-US-EricNeural", "en-US-SaraNeural": "en-US-MichelleNeural",
+                   "en-AU-WilliamNeural": "en-AU-WilliamMultilingualNeural"}
+
+def synthesize_neural_speech(text, output_file, lang):
+    """Render text with Edge-TTS. Raises if there is no connection; the caller then uses SAPI."""
+    import asyncio
+    import edge_tts
+    voice = _NEURAL_ALIASES.get(current_voice, current_voice)
+    if lang in ('ur', 'hi') and not text.isascii() and not voice.startswith(('ur-', 'hi-')):
+        voice = "ur-PK-AsadNeural" if lang == 'ur' else "hi-IN-MadhurNeural"
+    async def render():
+        await asyncio.wait_for(edge_tts.Communicate(text, voice).save(output_file), timeout=8)
+    asyncio.run(render())
+    if not os.path.getsize(output_file):
+        raise RuntimeError("no audio received")
+
+def neural_active():
+    return neural_voices and not OFFLINE_MODE
+
 def speak_local_tts(text, lang='en'):
     """Speak using an offline Windows voice, with fast interrupt checking"""
     global is_speaking, interrupt_flag
+
+    if neural_active():
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.mp3') as f:
+                temp_file = f.name
+            try:
+                synthesize_neural_speech(text, temp_file, lang)
+                play_audio(temp_file)
+                return True
+            finally:
+                try:
+                    os.remove(temp_file)
+                except OSError:
+                    pass
+        except Exception as e:
+            print(f"[Neural voice unavailable ({type(e).__name__}); using the offline Windows voice]")
 
     # The installed offline voices are English-only, so they can't read Urdu/Hindi script.
     # Speak whatever Latin text there is; the full reply is already printed on screen.
@@ -526,19 +495,7 @@ def speak_local_tts(text, lang='en'):
 
         synthesize_local_speech(text, temp_file)
 
-        # Play audio
-        pygame.mixer.music.load(temp_file)
-        pygame.mixer.music.play()
-        
-        # Wait for audio to finish (with faster interrupt check)
-        while pygame.mixer.music.get_busy():
-            if interrupt_flag:
-                pygame.mixer.music.stop()
-                break
-            time.sleep(0.05)  # Faster polling (was 0.1) for quicker interrupt response
-        
-        # Cleanup
-        pygame.mixer.music.unload()
+        play_audio(temp_file)
         try:
             os.remove(temp_file)
         except:
@@ -552,8 +509,8 @@ def speak_local_tts(text, lang='en'):
 ui_listeners = []
 last_speak_time = 0.0
 
-def speak(text, allow_interrupt=True, force_voice=False):
-    """Speak text with multi-language support"""
+def speak(text, allow_interrupt=True, force_voice=False, voice=True):
+    """Show, save and say a reply. voice=False: show and save only (it was already spoken)."""
     global is_speaking, interrupt_flag, interrupted_text, voice_mode, last_speak_time
     
     print(f"CHAOS: {text}")
@@ -562,17 +519,21 @@ def speak(text, allow_interrupt=True, force_voice=False):
             listener(text)
         except Exception as e:
             print(f"[UI listener error: {e}]")
-    log_conversation('assistant', text, current_language)
-    
     # NFR-01: time from the end of the user's command to CHAOS's first reply
     global command_started_at
+    latency = None
     if command_started_at is not None:
-        elapsed = time.time() - command_started_at
+        latency = elapsed = time.time() - command_started_at
         command_started_at = None
         print(f"[Response time: {elapsed:.2f}s]")
         record_metric("response_time_s", elapsed)
     
+    log_conversation('assistant', text, current_language, latency)
+    if not voice:
+        return interrupt_flag, interrupted_text
+
     # If voice mode is off and not forcing voice, just print (no speech)
+    interrupt_flag = False
     if not voice_mode and not force_voice:
         return False, None
     
@@ -807,9 +768,7 @@ def calibrate_microphone():
 
 def load_history(limit=None):
     """Conversation history from the local database, oldest first."""
-    sql = "SELECT role, content, timestamp FROM conversations ORDER BY id DESC"
-    rows = db_read(sql + (" LIMIT ?" if limit else ""), (limit,) if limit else ())
-    return [{"role": r, "content": c, "timestamp": t} for r, c, t in reversed(rows)]
+    return vault().messages(limit=limit)
 
 def remember_exchange(user_text, assistant_text):
     """Add an AI exchange to the follow-up context and persist it, so the next
@@ -817,7 +776,20 @@ def remember_exchange(user_text, assistant_text):
     conversation_context.append({"role": "user", "content": user_text})
     conversation_context.append({"role": "assistant", "content": assistant_text})
     del conversation_context[:-MAX_CONTEXT_MESSAGES]
-    store_save("llm_context", conversation_context)
+    setting_set("llm_context", conversation_context)
+
+def use_session_context(session_id):
+    """Continue an older conversation (or start a new one with None)."""
+    if session_id is None:
+        vault().new_session()
+        conversation_context.clear()
+    elif vault().open_session(session_id):
+        conversation_context[:] = [{"role": m["role"], "content": m["content"]}
+                                   for m in vault().messages(session_id, MAX_CONTEXT_MESSAGES)]
+    else:
+        return False
+    setting_set("llm_context", conversation_context)
+    return True
 
 # ==================== USER PREFERENCES (BR-04) ====================
 def save_preferences():
@@ -832,14 +804,16 @@ def save_preferences():
 
 def load_preferences():
     """Restore preferences and the AI's follow-up context from the last session."""
-    global current_voice, voice_mode, type_input_mode, urdu_mode, ollama_enabled
+    global current_voice, voice_mode, type_input_mode, urdu_mode, ollama_enabled, OFFLINE_MODE, neural_voices
+    OFFLINE_MODE = not setting_get("internet_access", False)
+    neural_voices = bool(setting_get("neural_voices", False))
     prefs = setting_get("preferences", {})
     current_voice = prefs.get("voice", current_voice)
     voice_mode = prefs.get("voice_mode", voice_mode)
     type_input_mode = prefs.get("type_input_mode", type_input_mode)
     urdu_mode = prefs.get("urdu_mode", urdu_mode)
     ollama_enabled = prefs.get("ollama_enabled", ollama_enabled)
-    conversation_context[:] = store_load("llm_context", [])[-MAX_CONTEXT_MESSAGES:]
+    conversation_context[:] = setting_get("llm_context", [])[-MAX_CONTEXT_MESSAGES:]
     if prefs or conversation_context:
         print(f"[Memory] Restored preferences and {len(conversation_context) // 2} recent AI exchange(s) from last session")
 
@@ -849,7 +823,9 @@ IMPORTANT: The user is speaking in Urdu. Respond in **Roman Urdu** (Urdu written
 For example, say 'Mai theek hun, aap batao?' instead of 'میں ٹھیک ہوں، آپ بتاؤ؟'.
 Do NOT use Urdu script: the offline voice can only read English letters.
 Keep responses natural, friendly, and conversational like a Pakistani friend.
-CAPABILITIES: You can control the PC. If user asks, reply with these EXACT command tags to trigger them:
+HONESTY: You only write text. You cannot set PINs, lock anything, block, create or delete files, start timers or change settings.
+Never say that you did such a thing. If asked for it, say you can't do that from this answer.
+CAPABILITIES: The only actions you can trigger are these, by writing the EXACT command tag:
 - Play Music: [CMD:play_music]
 - Stop Music: [CMD:stop_music]
 - Next Song: [CMD:next_song]
@@ -863,7 +839,9 @@ Example: User: "Gana lagao" -> You: "Theek hai! [CMD:play_music]" """
 SYSTEM_PROMPT_ENGLISH = """You are C.H.A.O.S., a helpful AI assistant.
 The user is speaking in English. Respond in clear, natural English.
 Be helpful, concise, and friendly.
-CAPABILITIES: You can control the PC. If user asks, reply with these EXACT command tags to trigger them:
+HONESTY: You only write text. You cannot set PINs, lock anything, block, create or delete files, start timers or change settings.
+Never say that you did such a thing. If asked for it, say you can't do that from this answer.
+CAPABILITIES: The only actions you can trigger are these, by writing the EXACT command tag:
 - Play Music: [CMD:play_music]
 - Stop Music: [CMD:stop_music]
 - Next Song: [CMD:next_song]
@@ -884,8 +862,7 @@ def resolve_ollama_model():
         installed = [m["name"] for m in requests.get(tags_url, timeout=5).json().get("models", [])]
     except Exception:
         return  # Ollama not reachable yet; ask_ollama reports that on first use
-    names = {n for name in installed for n in (name, name.split(":")[0])}
-    if ollama_model in names:
+    if {ollama_model, ollama_model + ":latest"} & set(installed):  # "llama3.2" means "llama3.2:latest", not "llama3.2:1b"
         return
     if installed:
         print(f"[AI Core] Model '{ollama_model}' isn't installed; using '{installed[0]}' instead. "
@@ -911,47 +888,178 @@ def warmup_ollama():
         print("[Warning] AI Core initialization failed - will retry on demand")
         return False
 
-def ask_ollama(query, history=None, language='en'):
-    # Choose system prompt based on detected language
-    system_prompt = SYSTEM_PROMPT_URDU if language in ['ur', 'hi'] else SYSTEM_PROMPT_ENGLISH
-    
-    # Prepare messages for API call
-    messages = []
-    
-    # 1. System Prompt
-    messages.append({"role": "system", "content": system_prompt})
-    
-    # 2. Add recent conversation context (for follow-ups)
-    if conversation_context:
-        # Add last N messages from context list
-        messages.extend(conversation_context[-MAX_CONTEXT_MESSAGES:])
-    
-    # 3. Add current query
+# Low-RAM fallback (P-FR-03): with less than this much free memory, answers come from the 1B model
+LOW_RAM_GB = 1.5
+LOW_RAM_MODEL = "llama3.2:1b"
+_low_ram = False
+
+def free_ram_gb():
+    import psutil
+    return psutil.virtual_memory().available / 1024 ** 3
+
+def choose_model():
+    """The configured model, or the small one while the PC is short of memory."""
+    global _low_ram
+    base = ollama_api_url.replace("/api/chat", "")
+    model, free = ollama_model, free_ram_gb()
+    low = False
+    if free < LOW_RAM_GB and model != LOW_RAM_MODEL:
+        try:
+            # A model that is already in memory needs no more of it, so switching would not help
+            loaded = {m["name"] for m in requests.get(base + "/api/ps", timeout=2).json().get("models", [])}
+            if not {model, model + ":latest"} & loaded:
+                installed = {m["name"] for m in requests.get(base + "/api/tags", timeout=2).json().get("models", [])}
+                low = LOW_RAM_MODEL in installed
+        except Exception:
+            pass  # Ollama isn't reachable; the request itself reports that
+    if low != _low_ram:
+        _low_ram = low
+        print(f"[AI Core] {free:.1f} GB of memory is free: using {LOW_RAM_MODEL if low else model}")
+        ui("low_ram", {"on": low, "free": round(free, 1), "model": LOW_RAM_MODEL if low else model})
+    return LOW_RAM_MODEL if low else model
+
+def ask_ollama(query, history=None, language='en', on_text=None):
+    """Ask the local model. on_text(piece) receives the answer while it is being written."""
+    messages = [{"role": "system", "content": SYSTEM_PROMPT_URDU if language in ['ur', 'hi'] else SYSTEM_PROMPT_ENGLISH}]
+    facts = list(vault().facts().items())[-30:]
+    if facts:
+        messages.append({"role": "system", "content": "What the user told you to remember (use it only when it is relevant):\n"
+                         + "\n".join(f"- {k}: {str(v['value'])[:200]}" for k, v in facts)})
+    messages.extend(conversation_context[-MAX_CONTEXT_MESSAGES:])
     messages.append({"role": "user", "content": query})
-    
-    # (The full conversation is saved to the local database by the main loop and speak())
+
     llm_start = time.time()
     try:
-        # print(f"[DEBUG] Connecting to Ollama at {ollama_api_url}...")
-        response = requests.post(
-            ollama_api_url,
-            json={"model": ollama_model, "messages": messages, "stream": False},  # Use context-aware messages
-            headers={"Content-Type": "application/json"},
-            timeout=60 # Restored standard timeout for production
-        )
-        # print(f"[DEBUG] Ollama response status: {response.status_code}")
-        
-        if response.status_code == 200:
-            record_metric("llm_response_s", time.time() - llm_start)
-            return response.json()["message"]["content"]
-        else:
-            return f"Error: {response.status_code}"
+        answer = []
+        with requests.post(ollama_api_url, json={"model": choose_model(), "messages": messages, "stream": True},
+                           stream=True, timeout=(5, 60)) as response:
+            if response.status_code != 200:
+                return f"Error: {response.status_code}"
+            for line in response.iter_lines():
+                if not line:
+                    continue
+                data = json.loads(line)
+                if data.get("error"):
+                    return f"Error: {data['error']}"
+                piece = data.get("message", {}).get("content", "")
+                if piece:
+                    answer.append(piece)
+                    if on_text:
+                        on_text(piece)
+        record_metric("llm_response_s", time.time() - llm_start)
+        return "".join(answer).strip()
     except requests.exceptions.ConnectionError:
         if language in ['ur', 'hi']:
             return "Ollama chal nahi raha. Pehle Ollama start karo."
         return "Ollama is not running. Please start Ollama first."
     except Exception as e:
         return f"Error: {e}"
+
+class SentenceSpeaker:
+    """Says an AI answer sentence by sentence while the model is still writing it (P-FR-02)."""
+    END = re.compile(r"(?<=[.!?\u06d4])\s+|\n+")
+
+    def __init__(self, language):
+        import queue
+        global is_speaking, interrupt_flag, interrupted_text
+        self.buffer, self.language, self.queue = "", language, queue.Queue()
+        is_speaking, interrupt_flag, interrupted_text = True, False, None
+        threading.Thread(target=check_for_interruption, daemon=True).start()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def feed(self, piece):
+        self.buffer += piece
+        parts = self.END.split(self.buffer)
+        self.buffer = parts.pop()
+        for part in parts:
+            self._say(part)
+
+    def _say(self, text):
+        text = re.sub(r"\[CMD:\w*\]?|[*#`_]", "", text).strip()
+        if text:
+            self.queue.put(text)
+
+    def _run(self):
+        while True:
+            text = self.queue.get()
+            if text is None:
+                return
+            if not interrupt_flag:
+                speak_local_tts(text, self.language)
+
+    def finish(self):
+        global is_speaking, last_speak_time
+        self._say(self.buffer)
+        self.queue.put(None)
+        self.thread.join()
+        is_speaking = False
+        last_speak_time = time.time()
+
+def ai_reply(query, language=None, commands=True):
+    """Answer with the local AI: live text, spoken sentence by sentence, checked for false claims.
+    Returns the same tuple as process_command()."""
+    language = language or current_language
+    if not ollama_enabled:
+        return (None, False, *speak("My AI brain is switched off. Turn on 'Ollama Brain' to ask open questions."))
+    # Requests for an action are checked for honesty before anything is shown or spoken
+    live = not chaos_commands.wants_action(query)
+    speaker = SentenceSpeaker(language) if live and voice_mode else None
+
+    def on_text(piece):
+        if live:
+            ui("stream", piece)
+            if speaker:
+                speaker.feed(piece)
+    try:
+        answer = ask_ollama(query, language=language, on_text=on_text)
+    except BaseException:
+        if speaker:
+            speaker.finish()
+        raise
+    tags = re.findall(r'\[CMD:([a-zA-Z0-9_]+)\]', answer) if commands else []
+    failed = answer.startswith(("Error", "Ollama is not running", "Ollama chal nahi"))
+    text = re.sub(r'\[CMD:[a-zA-Z0-9_]*\]', '', answer).strip()
+    if not tags and not failed:
+        text = chaos_commands.honest(query, text)
+    text = text or "I don't have an answer to that."
+    if not failed and text != chaos_commands.NOT_DONE:
+        remember_exchange(query, text)
+    if speaker and not failed:
+        speak(text, voice=False)
+        speaker.finish()
+        result = interrupt_flag, interrupted_text
+    else:
+        if speaker:
+            speaker.finish()
+        result = speak(text)
+    if tags:
+        run_ai_command(tags[0])
+    return (None, False, *result)
+
+def run_ai_command(command):
+    """Run the one action the AI asked for with a [CMD:...] tag."""
+    print(f"[AI command: {command}]")
+    if command in ('play_music', 'stop_music', 'next_song'):
+        media_control({'play_music': 'play', 'stop_music': 'stop', 'next_song': 'next'}[command])
+    elif command == 'open_youtube':
+        if not open_website("https://youtube.com", "YouTube"):
+            speak(OFFLINE_BLOCK_MESSAGE)
+    elif command == 'open_google':
+        if not open_website("https://google.com", "Google"):
+            speak(OFFLINE_BLOCK_MESSAGE)
+    elif command == 'system_info':
+        info = get_system_info()
+        parts = [f"Battery: {info['battery']}%"] if info.get('battery') is not None else []
+        if 'ram_used' in info:
+            parts.append(f"RAM: {info['ram_used']}%")
+        speak(", ".join(parts) or "I couldn't read the system status.")
+    elif command == 'weather':
+        speak(get_weather("Lahore") or OFFLINE_BLOCK_MESSAGE)
+    elif command == 'scan_screen':
+        speak(scan_screen())
+    elif command == 'antigravity':
+        speak("What should I write to Antigravity?")
 
 # ==================== TRUE SIGHT (FR-03, NFR-02) ====================
 # On-demand screen understanding, fully local:
@@ -965,34 +1073,53 @@ TRUE_SIGHT_SYSTEM_PROMPT = (
     "You are given the text visible on the user's screen, read by OCR, so layout and colours "
     "are lost and a few characters may be misread. Base your answer only on that text.")
 
+def ocr_image(image_path):
+    """Read the text in an image file with the Windows OCR engine. Returns '' if there is none."""
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", TRUE_SIGHT_OCR_SCRIPT, image_path],
+        capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode('utf-8', 'replace').strip()[:300] or "OCR failed")
+    return result.stdout.decode('utf-8', 'replace').strip()
+
 def ocr_screen():
-    """Capture the screen and read its text with the Windows OCR engine. Returns '' if no text."""
+    """Capture the screen and read its text. The screenshot is always deleted."""
     with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as f:
         image_path = f.name
     try:
         pyautogui.screenshot().save(image_path)
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-File", TRUE_SIGHT_OCR_SCRIPT, image_path],
-            capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.decode('utf-8', 'replace').strip()[:300] or "OCR failed")
-        return result.stdout.decode('utf-8', 'replace').strip()
+        return ocr_image(image_path)
     finally:
         try:
             os.remove(image_path)  # screenshots are never kept
         except OSError:
             pass
 
-def ask_about_screen_text(screen_text, instruction, max_tokens):
+def ocr_bytes(data, ext):
+    """Read the text in an uploaded picture. The temporary copy is always deleted."""
+    from PIL import Image
+    with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as f:
+        image_path = f.name
+    try:
+        with Image.open(BytesIO(data)) as image:
+            image.convert("RGB").save(image_path)
+        return ocr_image(image_path)
+    finally:
+        try:
+            os.remove(image_path)
+        except OSError:
+            pass
+
+def ask_about_screen_text(screen_text, instruction, max_tokens, source="SCREEN TEXT", system=TRUE_SIGHT_SYSTEM_PROMPT):
     """Ask the local text model about OCR'd screen text."""
     response = requests.post(
         ollama_api_url,
         json={
-            "model": ollama_model,
+            "model": choose_model(),
             "messages": [
-                {"role": "system", "content": TRUE_SIGHT_SYSTEM_PROMPT},
-                {"role": "user", "content": f"SCREEN TEXT:\n{screen_text[:TRUE_SIGHT_MAX_CHARS]}\n\nTASK: {instruction}"},
+                {"role": "system", "content": system},
+                {"role": "user", "content": f"{source}:\n{screen_text[:TRUE_SIGHT_MAX_CHARS]}\n\nTASK: {instruction}"},
             ],
             "stream": False,
             "options": {"num_predict": max_tokens},
@@ -1398,6 +1525,20 @@ def take_screenshot(workspace_path):
     except Exception as e:
         return False, str(e), None
 
+def find_shortcut(name):
+    """The Start menu shortcut that fits an app name best."""
+    wanted, best = name.lower(), None
+    for root in (os.environ.get('ProgramData', ''), os.environ.get('APPDATA', '')):
+        for folder, _, files in os.walk(os.path.join(root, 'Microsoft', 'Windows', 'Start Menu', 'Programs')):
+            for f in files:
+                title = os.path.splitext(f)[0].lower()
+                if f.lower().endswith('.lnk') and 'uninstall' not in title:
+                    if title == wanted:
+                        return os.path.join(folder, f)
+                    if wanted in title and (best is None or len(f) < len(os.path.basename(best))):
+                        best = os.path.join(folder, f)
+    return best
+
 def launch_app(app_name):
     """Launch an application by name (case-insensitive)"""
     import glob
@@ -1455,22 +1596,29 @@ def launch_app(app_name):
         if app_lower in special_apps:
             exe_path = special_apps[app_lower]
             if os.path.exists(exe_path.split(' ')[0]):  # Check if exe exists
-                subprocess.Popen(exe_path, shell=True)
+                program, _, arguments = exe_path.partition(' ')
+                subprocess.Popen([program, *arguments.split()])
                 return True, app_lower.title()
         
         # 2. Check standard app mappings
         if app_lower in app_mappings:
             actual_app = app_mappings[app_lower]
-            if actual_app.startswith('ms-'):
-                os.startfile(actual_app)
-            else:
-                subprocess.Popen(f'start "" "{actual_app}"', shell=True)
-            return True, actual_app
+            if actual_app == 'code':
+                actual_app = os.path.join(local_appdata, 'Programs', 'Microsoft VS Code', 'Code.exe')
+            os.startfile(actual_app)  # finds programs registered with Windows; no command shell
+            return True, app_lower
         
-        # 3. Fallback: Try Title Case with start command
-        actual_app = app_name.strip().title()
-        subprocess.Popen(f'start "" "{actual_app}"', shell=True)
-        return True, actual_app
+        # 3. Any other name: only letters, digits, spaces, dots and dashes
+        name = app_name.strip()
+        if not re.fullmatch(r"[\w .+-]{1,60}", name):
+            return False, "that isn't an app name"
+        found = shutil.which(name)
+        if found:
+            os.startfile(found)
+            return True, name
+        shortcut = find_shortcut(name)
+        os.startfile(shortcut or name)
+        return True, name
         
     except Exception as e:
         return False, str(e)
@@ -1646,7 +1794,7 @@ def send_whatsapp_message(phone_number, message):
 def save_note(note_content, workspace_path=None):
     """Save a note to the local database"""
     try:
-        db_write("INSERT INTO notes (timestamp, content) VALUES (?, ?)", (_now(), note_content))
+        vault().add_note(note_content)
         return True
     except Exception as e:
         print(f"[Database error saving note: {e}]")
@@ -1654,8 +1802,7 @@ def save_note(note_content, workspace_path=None):
 
 def get_recent_notes(limit=5):
     """Most recent notes, oldest first"""
-    rows = db_read("SELECT content FROM notes ORDER BY id DESC LIMIT ?", (limit,))
-    return [content for (content,) in reversed(rows)]
+    return [n["content"] for n in reversed(vault().notes(limit))]
 
 def calculate(expression):
     """Safely evaluate a math expression"""
@@ -1722,18 +1869,13 @@ def lock_pc():
         return False
 
 def shutdown_pc(action='shutdown', delay=0):
-    """Shutdown, restart, or sleep the PC"""
+    """Shut down, restart or sleep the PC, or cancel a shutdown. True if Windows accepted it."""
+    command = {'shutdown': ['shutdown', '/s', '/t', str(int(delay))], 'restart': ['shutdown', '/r', '/t', str(int(delay))],
+               'cancel': ['shutdown', '/a'],
+               'sleep': ['rundll32.exe', 'powrprof.dll,SetSuspendState', '0,1,0']}[action]
     try:
-        if action == 'shutdown':
-            os.system(f'shutdown /s /t {delay}')
-        elif action == 'restart':
-            os.system(f'shutdown /r /t {delay}')
-        elif action == 'cancel':
-            os.system('shutdown /a')
-        elif action == 'sleep':
-            os.system('rundll32.exe powrprof.dll,SetSuspendState 0,1,0')
-        return True
-    except:
+        return subprocess.run(command, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW).returncode == 0
+    except OSError:
         return False
 
 def manage_window(action):
@@ -2166,51 +2308,72 @@ pomodoro_started_at = 0.0  # read by the GUI to show the countdown
 pomodoro_work_minutes = 25
 pomodoro_break_minutes = 5
 
+pomodoro_paused = False
+pomodoro_phase = "Focus"
+pomodoro_left = 0        # seconds left when the clock was last set
+_pomodoro_run = 0        # a new number ends the previous timer thread
+
+def pomodoro_remaining():
+    return max(0, pomodoro_left - (0 if pomodoro_paused else time.time() - pomodoro_started_at))
+
 def start_pomodoro(work_minutes=25, break_minutes=5):
-    """Start a pomodoro focus timer"""
-    global pomodoro_active, pomodoro_thread, pomodoro_started_at, pomodoro_work_minutes, pomodoro_break_minutes
-    
+    """Start a focus timer: work_minutes of focus, then a break. Phase changes are announced."""
+    global pomodoro_active, pomodoro_started_at, pomodoro_work_minutes, pomodoro_break_minutes
+    global pomodoro_paused, pomodoro_phase, pomodoro_left, _pomodoro_run
     if pomodoro_active:
         return "Pomodoro is already running. Say 'stop pomodoro' to cancel."
-    pomodoro_active = True
-    pomodoro_started_at = time.time()
     pomodoro_work_minutes, pomodoro_break_minutes = work_minutes, break_minutes
-    
-    def pomodoro_cycle():
-        global pomodoro_active
-        pomodoro_active = True
-        
-        # Work phase
-        print(f"[Pomodoro] Work phase started - {work_minutes} minutes")
-        for i in range(work_minutes * 60):
-            if not pomodoro_active:
-                return
-            time.sleep(1)
-        
-        if pomodoro_active:
-            speak("Work phase complete! Time for a break.", force_voice=True)
-            print(f"[Pomodoro] Break phase - {break_minutes} minutes")
-            
-            # Break phase
-            for i in range(break_minutes * 60):
-                if not pomodoro_active:
-                    return
-                time.sleep(1)
-            
-            if pomodoro_active:
-                speak("Break over! Ready to focus again?", force_voice=True)
+    pomodoro_paused, pomodoro_phase, pomodoro_left = False, "Focus", work_minutes * 60
+    pomodoro_started_at = time.time()
+    pomodoro_active = True
+    _pomodoro_run += 1
+    run = _pomodoro_run
+
+    def cycle():
+        global pomodoro_active, pomodoro_phase, pomodoro_left, pomodoro_started_at
+        while pomodoro_active and run == _pomodoro_run:
+            if pomodoro_remaining() > 0:
+                time.sleep(0.5)
+            elif pomodoro_phase == "Focus":
+                pomodoro_phase, pomodoro_left, pomodoro_started_at = "Break", pomodoro_break_minutes * 60, time.time()
+                speak("Work phase complete! Time for a break.", force_voice=True)
+            else:
                 pomodoro_active = False
-    
-    pomodoro_thread = threading.Thread(target=pomodoro_cycle, daemon=True)
-    pomodoro_thread.start()
-    
-    return f"Pomodoro started! {work_minutes} minutes of focus, then {break_minutes} minute break."
+                speak("Break over! Ready to focus again?", force_voice=True)
+
+    threading.Thread(target=cycle, daemon=True).start()
+    print(f"[Pomodoro] Started: {work_minutes} min focus, {break_minutes} min break")
+    return f"Pomodoro started! {work_minutes} minutes of focus, then a {break_minutes} minute break."
+
+def pause_pomodoro():
+    global pomodoro_paused, pomodoro_left
+    if not pomodoro_active:
+        return "No pomodoro timer running."
+    if not pomodoro_paused:
+        pomodoro_left = pomodoro_remaining()
+        pomodoro_paused = True
+    return "Pomodoro paused."
+
+def resume_pomodoro():
+    global pomodoro_paused, pomodoro_started_at
+    if not pomodoro_active:
+        return "No pomodoro timer running."
+    if pomodoro_paused:
+        pomodoro_started_at = time.time()
+        pomodoro_paused = False
+    return "Pomodoro resumed."
+
+def pomodoro_status():
+    if not pomodoro_active:
+        return "No pomodoro timer running."
+    left = round(pomodoro_remaining())
+    return f"{left // 60} minutes and {left % 60} seconds of {pomodoro_phase.lower()} left{', paused' if pomodoro_paused else ''}."
 
 def stop_pomodoro():
     """Stop the pomodoro timer"""
-    global pomodoro_active
+    global pomodoro_active, pomodoro_paused
     if pomodoro_active:
-        pomodoro_active = False
+        pomodoro_active = pomodoro_paused = False
         return "Pomodoro timer stopped."
     return "No pomodoro timer running."
 
@@ -2314,41 +2477,22 @@ def get_system_health():
 
 # --- MEMORY SYSTEM (Knowledge Base) ---
 def load_memory():
-    """Load remembered facts from the local database"""
-    return store_load("memory", {})
-
-def save_memory(memory):
-    """Save remembered facts to the local database"""
-    try:
-        store_save("memory", memory)
-        return True
-    except Exception as e:
-        print(f"[Database error saving memory: {e}]")
-        return False
+    """Remembered facts: {key: {'value', 'timestamp'}}"""
+    return vault().facts()
 
 def remember_fact(key, value):
     """Remember a fact"""
-    memory = load_memory()
-    memory[key.lower()] = {
-        'value': value,
-        'timestamp': datetime.datetime.now().isoformat()
-    }
-    save_memory(memory)
+    vault().set_fact(key, value)
     return f"I'll remember that {key} is {value}."
 
 def recall_fact(key):
     """Recall a remembered fact"""
-    memory = load_memory()
-    if key.lower() in memory:
-        return memory[key.lower()]['value']
-    return None
+    fact = vault().facts().get(key.strip().lower())
+    return fact['value'] if fact else None
 
 def forget_fact(key):
     """Forget a fact"""
-    memory = load_memory()
-    if key.lower() in memory:
-        del memory[key.lower()]
-        save_memory(memory)
+    if vault().delete_fact(key):
         return f"I've forgotten about {key}."
     return f"I don't have anything stored about {key}."
 
@@ -2420,28 +2564,19 @@ def search_files(query, search_dirs=None):
     return results
 
 # --- CONVERSATION EXPORT ---
-def export_conversation(workspace_path):
-    """Export conversation history to markdown"""
+def export_conversation(workspace_path, fmt="md", passphrase=None):
+    """Export the conversation history as Markdown, JSON or an encrypted file.
+    Returns (True, file name) or (False, reason)."""
     history = load_history()
     if not history:
         return False, "No conversation history to export."
-    
     try:
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"conversation_{timestamp}.md"
-        filepath = os.path.join(workspace_path, filename)
-        
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write("# CHAOS Conversation Export\n\n")
-            f.write(f"Exported: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-            f.write("---\n\n")
-            
-            for msg in history:
-                if msg['role'] == 'system':
-                    continue
-                role = "**You**" if msg['role'] == 'user' else "**CHAOS**"
-                f.write(f"{role}: {msg['content']}\n\n")
-        
+        now = datetime.datetime.now()
+        text = chaos_tools.transcript(history, fmt, now.strftime('%Y-%m-%d %H:%M:%S'))
+        data = chaos_tools.encrypt_text(text, passphrase) if passphrase else text.encode('utf-8')
+        filename = f"conversation_{now.strftime('%Y%m%d_%H%M%S')}.{'chaos' if passphrase else fmt}"
+        with open(os.path.join(workspace_path, filename), 'wb') as f:
+            f.write(data)
         return True, filename
     except Exception as e:
         return False, str(e)
@@ -2692,61 +2827,56 @@ def wikipedia_summary(topic):
         return f"Error looking up {topic}."
 
 # --- REMINDER SYSTEM ---
-def load_reminders():
-    return store_load("reminders", [])
-
-def save_reminders(reminders):
-    store_save("reminders", reminders)
+def add_reminder(message, due):
+    """Save a reminder; the reminder loop says it aloud when it is due."""
+    return vault().add_item("reminder", message, due_at=due.isoformat(timespec='seconds'))
 
 def set_reminder(message, minutes):
     """Set a reminder that triggers after X minutes"""
-    remind_time = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
-    
-    reminders = load_reminders()
-    reminders.append({
-        'message': message,
-        'time': remind_time.isoformat(),
-        'triggered': False
-    })
-    save_reminders(reminders)
-    
-    # Start reminder thread
-    def reminder_thread():
-        time.sleep(minutes * 60)
-        speak(f"Reminder: {message}", force_voice=True)
-        print(f"\n[REMINDER] {message}")
-    
-    threading.Thread(target=reminder_thread, daemon=True).start()
-    
+    add_reminder(message, datetime.datetime.now() + datetime.timedelta(minutes=minutes))
     return f"Reminder set for {minutes} minutes from now: {message}"
 
+_reminder_loop_on = False
+
+def start_reminder_loop():
+    """Watch the saved reminders. Ones that came due while CHAOS was closed are said at the next start."""
+    global _reminder_loop_on
+    if _reminder_loop_on:
+        return
+    _reminder_loop_on = True
+
+    def loop():
+        while _reminder_loop_on:
+            try:
+                now = datetime.datetime.now()
+                for r in vault().items("reminder"):
+                    if not r["done"] and r["due_at"] and r["due_at"] <= now.isoformat():
+                        vault().update_item(r["id"], done=True)
+                        late = (now - datetime.datetime.fromisoformat(r["due_at"])).total_seconds() > 120
+                        print(f"[REMINDER] {r['title']}")
+                        speak(f"{'Missed reminder' if late else 'Reminder'}: {r['title']}", force_voice=True)
+                        ui("refresh")
+            except Exception as e:
+                print(f"[Reminder error: {e}]")
+            time.sleep(1)
+    threading.Thread(target=loop, daemon=True, name="chaos-reminders").start()
+
 def list_reminders():
-    """List all active reminders"""
-    reminders = load_reminders()
-    if not reminders:
+    """List the reminders that are still to come"""
+    rows = sorted((r for r in vault().items("reminder") if not r["done"]), key=lambda r: r["due_at"])
+    if not rows:
         return "No reminders set."
-    
-    result = "Your reminders:\n"
-    for i, r in enumerate(reminders, 1):
-        result += f"{i}. {r['message']} (at {r['time'][:16]})\n"
-    return result
+    return "Your reminders:\n" + "\n".join(
+        f"{i}. {r['title']} ({datetime.datetime.fromisoformat(r['due_at']).strftime('%d %b, %I:%M %p')})" for i, r in enumerate(rows, 1))
 
 # --- TODO LIST ---
 def load_todos():
-    return store_load("todos", [])
-
-def save_todos(todos):
-    store_save("todos", todos)
+    return [{"id": t["id"], "task": t["title"], "done": t["done"], "priority": t["priority"], "created": t["created"]}
+            for t in vault().items("task")]
 
 def add_todo(task):
     """Add a new todo item"""
-    todos = load_todos()
-    todos.append({
-        'task': task,
-        'done': False,
-        'created': datetime.datetime.now().isoformat()
-    })
-    save_todos(todos)
+    vault().add_item("task", task)
     return f"Added to your list: {task}"
 
 def list_todos():
@@ -2754,30 +2884,25 @@ def list_todos():
     todos = load_todos()
     if not todos:
         return "Your todo list is empty!"
-    
-    result = "Your todo list:\n"
-    for i, t in enumerate(todos, 1):
-        status = "✓" if t['done'] else "○"
-        result += f"{status} {i}. {t['task']}\n"
-    return result
+    return "Your todo list:\n" + "\n".join(
+        f"{'✓' if t['done'] else '○'} {i}. {t['task']}{' (high priority)' if t['priority'] == 'high' else ''}" for i, t in enumerate(todos, 1))
 
 def complete_todo(index):
     """Mark a todo as complete"""
     todos = load_todos()
     if 0 < index <= len(todos):
-        todos[index-1]['done'] = True
-        save_todos(todos)
-        return f"Completed: {todos[index-1]['task']}"
+        vault().update_item(todos[index - 1]["id"], done=True)
+        return f"Completed: {todos[index - 1]['task']}"
     return "Invalid todo number."
 
 def clear_todos():
     """Clear completed todos"""
-    todos = load_todos()
-    todos = [t for t in todos if not t['done']]
-    save_todos(todos)
+    for t in load_todos():
+        if t["done"]:
+            vault().delete_item(t["id"])
     return "Cleared completed tasks."
 
-# --- QR CODE GENERATOR ---
+# --- QR CODE ---
 def generate_qr_code(text, workspace_path):
     """Generate a QR code from text"""
     try:
@@ -2916,34 +3041,37 @@ def toggle_dark_mode():
 
 # --- SYSTEM CLEANUP ---
 def empty_recycle_bin():
-    """Empty the recycle bin"""
-    try:
-        from ctypes import windll
-        windll.shell32.SHEmptyRecycleBinW(None, None, 0x0007)
-        return "Recycle bin emptied."
-    except:
-        return "Couldn't empty recycle bin."
+    """Empty the recycle bin (only called after the user confirmed)"""
+    result = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 0x0007)
+    # Windows also reports an error when the bin was already empty
+    return "Recycle Bin emptied." if result == 0 else "The Recycle Bin was already empty, or Windows refused."
 
-def clear_temp_files():
-    """Clear temporary files"""
-    try:
-        import shutil
-        temp_path = os.environ.get('TEMP', 'C:\\Windows\\Temp')
-        count = 0
-        for item in os.listdir(temp_path):
-            try:
-                item_path = os.path.join(temp_path, item)
-                if os.path.isfile(item_path):
-                    os.remove(item_path)
+def clear_temp_files(temp_path=None, older_than_hours=24):
+    """Delete old items in the temp folder (only called after the user confirmed).
+    Newer ones are kept: open programs may still need them."""
+    temp_path = temp_path or tempfile.gettempdir()
+    limit, count = time.time() - older_than_hours * 3600, 0
+    for item in os.listdir(temp_path):
+        path = os.path.join(temp_path, item)
+        try:
+            if os.path.isfile(path) or os.path.islink(path):
+                if os.path.getmtime(path) < limit:
+                    os.remove(path)
                     count += 1
-                elif os.path.isdir(item_path):
-                    shutil.rmtree(item_path)
-                    count += 1
-            except:
-                pass
-        return f"Cleared {count} temporary items."
-    except:
-        return "Couldn't clear temp files."
+            elif newest_change(path) < limit:
+                shutil.rmtree(path)
+                count += 1
+        except OSError:
+            pass  # in use or protected
+    return f"Cleared {count} temporary items older than a day."
+
+def newest_change(folder):
+    """Time of the latest change anywhere in a folder."""
+    newest = os.path.getmtime(folder)
+    for base, dirs, files in os.walk(folder):
+        for name in dirs + files:
+            newest = max(newest, os.lstat(os.path.join(base, name)).st_mtime)
+    return newest
 
 # --- IP ADDRESS ---
 def get_ip_address():
@@ -2991,38 +3119,18 @@ def stop_stopwatch():
     return f"Time: {seconds:.1f} seconds"
 
 # --- HABIT TRACKER ---
-def load_habits():
-    return store_load("habits", {})
-
-def save_habits(habits):
-    store_save("habits", habits)
-
 def track_habit(habit_name):
-    """Mark a habit as done for today"""
-    habits = load_habits()
-    today = datetime.datetime.now().strftime("%Y-%m-%d")
-    
-    if habit_name not in habits:
-        habits[habit_name] = {'streak': 0, 'dates': []}
-    
-    if today not in habits[habit_name]['dates']:
-        habits[habit_name]['dates'].append(today)
-        habits[habit_name]['streak'] = len(habits[habit_name]['dates'])
-        save_habits(habits)
-        return f"Habit '{habit_name}' tracked! Streak: {habits[habit_name]['streak']} days!"
-    
-    return f"You already tracked '{habit_name}' today! Streak: {habits[habit_name]['streak']} days."
+    """Mark a habit as done for today (counts once per date)"""
+    added, current, best = vault().track_habit(habit_name)
+    days = f"{current} day{'s' if current != 1 else ''}"
+    return f"Habit '{habit_name}' tracked! Streak: {days}, best {best}." if added else f"You already tracked '{habit_name}' today! Streak: {days}."
 
 def get_habit_stats():
     """Get all habit statistics"""
-    habits = load_habits()
+    habits = vault().habits()
     if not habits:
         return "No habits tracked yet. Say 'track habit [name]' to start!"
-    
-    result = "Your habits:\n"
-    for name, data in habits.items():
-        result += f"- {name}: {data['streak']} day streak\n"
-    return result
+    return "Your habits:\n" + "\n".join(f"- {h['name']}: {h['current']} day streak, best {h['best']}" for h in habits)
 
 # ==================== END PHASE 6 FUNCTIONS ====================
 
@@ -3197,9 +3305,7 @@ def show_settings_menu():
             confirm = input("⚠️  Clear ALL conversation history? (yes/no): ").strip().lower()
             if confirm == 'yes':
                 try:
-                    db_write("DELETE FROM conversations")
-                    conversation_context.clear()
-                    store_save("llm_context", [])
+                    clear_conversations()
                     print("✓ Conversation history cleared!")
                 except Exception as e:
                     print(f"Could not clear history: {e}")
@@ -3415,6 +3521,41 @@ def find_antigravity_window():
     except:
         return False
 
+# ==================== PRIVACY RED-LINES (BR-02, Deliverable 4 Screen 10) ====================
+# Sensitive file types CHAOS never creates, reads, moves or deletes, even inside its workspace.
+# Each group can be switched off by the Device Owner in Settings > Permissions (all on by default).
+REDLINE_RULES = {
+    ".SSH-Keys": {"dirs": {".ssh"}, "names": {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts", "authorized_keys"},
+                  "prefixes": ("id_rsa", "id_ed25519", "id_ecdsa"), "exts": {".pem", ".ppk", ".key", ".pub"}},
+    ".Environment-Variables": {"names": {".env"}, "prefixes": (".env.",), "exts": {".env"}},
+    ".Local-Credentials": {"names": {"credentials", "credentials.json", ".git-credentials", ".netrc", ".chaos.key", ".npmrc", ".pypirc"},
+                           "exts": {".kdbx", ".pfx", ".p12", ".keystore"}},
+    ".Browser-History": {"names": {"history", "cookies", "login data", "web data", "places.sqlite", "cookies.sqlite", "logins.json", "key4.db"}},
+    ".Temporary-System-Files": {"names": {"thumbs.db", "desktop.ini", "pagefile.sys", "hiberfil.sys", "ntuser.dat"},
+                                "prefixes": ("~$",), "exts": {".tmp", ".sys", ".dmp"}},
+}
+
+def is_redlined(path):
+    """True if a file matches an enabled privacy red-line."""
+    rules = setting_get("privacy_redlines") or {}
+    name = os.path.basename(path).lower()
+    parts = {p.lower() for p in os.path.normpath(path).split(os.sep)}
+    ext = os.path.splitext(name)[1]
+    for group, r in REDLINE_RULES.items():
+        if not rules.get(group, True):
+            continue
+        if (name in r.get("names", ()) or ext in r.get("exts", ()) or parts & r.get("dirs", set())
+                or any(name.startswith(p) for p in r.get("prefixes", ()))):
+            return True
+    return False
+
+def has_words(query, words):
+    """True if the words stand in the query as whole words ('hi' must not match 'this')."""
+    words = words.strip()
+    if not re.search(r"[a-z]", words):
+        return words in query  # symbols such as % or +
+    return re.search(r"(?<![a-z])" + re.escape(words) + r"s?(?![a-z])", query) is not None
+
 def process_command(query, history, language='en'):
     """Process a single command and return (response_text, should_exit, was_interrupted, interrupted_query)"""
     global voice_mode, current_language, urdu_mode, current_voice, awaiting_confirmation, pending_antigravity_request, last_context
@@ -3423,8 +3564,13 @@ def process_command(query, history, language='en'):
     # Set current language for TTS
     current_language = language
     
+    # Exact commands first: safety gate, PIN and lock, tasks, files, internet (chaos_commands.py)
+    result = chaos_commands.dispatch(query)
+    if result is not None:
+        return result
+    
     # Resolve "it" / "that" to last_context if applicable
-    if last_context and any(x in query for x in ['open it', 'show it', 'view it', 'open that', 'show that']):
+    if last_context and any(has_words(query, x) for x in ['open it', 'show it', 'view it', 'open that', 'show that']):
         # Replace the pronoun with actual path/name
         if os.path.exists(last_context):
             os.startfile(last_context)
@@ -3442,17 +3588,22 @@ def process_command(query, history, language='en'):
         os.makedirs(WORKSPACE, exist_ok=True)
     
     def is_safe_path(filepath):
-        """Check if a path is within the safe workspace"""
+        """Check if a path is within the safe workspace and not covered by a privacy red-line"""
         try:
-            # Resolve to absolute path and check if it starts with workspace
+            # Resolve to absolute path and check it is the workspace or inside it
             real_path = os.path.realpath(filepath)
             workspace_path = os.path.realpath(WORKSPACE)
-            return real_path.startswith(workspace_path)
-        except:
+            if real_path != workspace_path and not real_path.startswith(workspace_path + os.sep):
+                return False
+            if is_redlined(real_path):
+                print(f"[Privacy] Blocked by a privacy red-line: {os.path.basename(real_path)}")
+                return False
+            return True
+        except Exception:
             return False
     
     # DEACTIVATE / SLEEP command
-    if any(x in query for x in ['deactivate', 'sleep mode', 'standby', 'go to sleep']):
+    if any(has_words(query, x) for x in ['deactivate', 'sleep mode', 'standby', 'go to sleep']):
         global is_awake
         is_awake = False
         speak("Entering standby mode. Say 'CHAOS Activate' to wake me up.", allow_interrupt=False)
@@ -3460,12 +3611,12 @@ def process_command(query, history, language='en'):
         return None, False, False, None
         
     # SHUTDOWN / EXIT command
-    elif any(x in query for x in ['shutdown system', 'exit program', 'terminate']):
+    elif any(has_words(query, x) for x in ['shutdown system', 'exit program', 'terminate']):
         speak("Shutting down completely. Goodbye, Sir.", allow_interrupt=False)
         return None, True, False, None
     
     # SCAN SCREEN command - analyze what's on screen
-    elif any(x in query for x in ['true sight scan', 'use true sight', 'read my screen', 'read screen', 'scan screen', 'scan my screen', 'what do you see', 'analyze screen', 'look at my screen', 'whats on my screen', "what's on my screen"]):
+    elif any(has_words(query, x) for x in ['true sight scan', 'use true sight', 'read my screen', 'read screen', 'scan screen', 'scan my screen', 'what do you see', 'analyze screen', 'look at my screen', 'whats on my screen', "what's on my screen"]):
         was_interrupted, int_text = speak("Scanning your screen, please wait...")
         if was_interrupted:
             return None, False, was_interrupted, int_text
@@ -3488,7 +3639,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # VOICE CHANGE command - switch accent/personality
-    elif any(x in query for x in ['switch to', 'change voice', 'use voice', 'change to', 'switch voice']):
+    elif any(has_words(query, x) for x in ['switch to', 'change voice', 'use voice', 'change to', 'switch voice']):
         # Extract the voice name from the query
         voice_name = None
         for trigger in ['switch to', 'change voice to', 'use voice', 'change to', 'switch voice to']:
@@ -3509,17 +3660,17 @@ def process_command(query, history, language='en'):
             return None, False, was_interrupted, int_text
     
     # TRUE SIGHT commands - proactive screen monitoring (like Dota 2!)
-    elif any(x in query for x in ['enable true sight', 'activate true sight', 'true sight on', 'true sight enable', 'start true sight']):
+    elif any(has_words(query, x) for x in ['enable true sight', 'activate true sight', 'true sight on', 'true sight enable', 'start true sight']):
         start_screen_watcher()
         was_interrupted, int_text = speak("True Sight activated. I can now see all. Errors cannot hide from me.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['disable true sight', 'deactivate true sight', 'true sight off', 'true sight disable', 'stop true sight']):
+    elif any(has_words(query, x) for x in ['disable true sight', 'deactivate true sight', 'true sight off', 'true sight disable', 'stop true sight']):
         stop_screen_watcher()
         was_interrupted, int_text = speak("True Sight deactivated. Returning to normal vision.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['true sight status', 'is true sight on', 'is true sight active', 'true sight check']):
+    elif any(has_words(query, x) for x in ['true sight status', 'is true sight on', 'is true sight active', 'true sight check']):
         if screen_watcher_enabled:
             was_interrupted, int_text = speak("True Sight is active. I am watching over your code.")
         else:
@@ -3529,20 +3680,20 @@ def process_command(query, history, language='en'):
     # ==================== PHASE 5 COMMANDS (NEW FEATURES) ====================
     
     # DICTATION MODE - must check first so we can type instead of process
-    elif dictation_mode and not any(x in query for x in ['stop dictation', 'end dictation', 'dictation off']):
+    elif dictation_mode and not any(has_words(query, x) for x in ['stop dictation', 'end dictation', 'dictation off']):
         # In dictation mode, type what was said
         type_text(query)
         print(f"[Typed: {query}]")
         return None, False, False, None
     
     # SMART CLIPBOARD commands
-    elif any(x in query for x in ['summarize clipboard', 'summarize what i copied', 'summarize my clipboard', 'tldr clipboard']):
+    elif any(has_words(query, x) for x in ['summarize clipboard', 'summarize what i copied', 'summarize my clipboard', 'tldr clipboard']):
         was_interrupted, int_text = speak("Summarizing clipboard contents...")
         result = summarize_clipboard()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['translate clipboard', 'translate what i copied']):
+    elif any(has_words(query, x) for x in ['translate clipboard', 'translate what i copied']):
         # Extract target language if specified
         target = "Urdu"
         if 'to ' in query:
@@ -3552,20 +3703,20 @@ def process_command(query, history, language='en'):
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['explain clipboard', 'explain this code', 'explain what i copied', 'what does this code do']):
+    elif any(has_words(query, x) for x in ['explain clipboard', 'explain this code', 'explain what i copied', 'what does this code do']):
         was_interrupted, int_text = speak("Analyzing the code...")
         result = explain_clipboard_code()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # QUICK MATH & CONVERSIONS
-    elif any(x in query for x in ['calculate', 'convert', 'how much is', 'what is']) and any(x in query for x in ['%', 'usd', 'pkr', 'eur', 'gbp', 'inr', 'km', 'mile', 'celsius', 'fahrenheit', '+', '-', '*', '/']):
+    elif any(has_words(query, x) for x in ['calculate', 'convert', 'how much is', 'what is']) and any(has_words(query, x) for x in ['%', 'usd', 'pkr', 'eur', 'gbp', 'inr', 'km', 'mile', 'celsius', 'fahrenheit', '+', '-', '*', '/']):
         result = quick_math(query)
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # PASSWORD GENERATOR
-    elif any(x in query for x in ['generate password', 'create password', 'make password', 'random password', 'strong password']):
+    elif any(has_words(query, x) for x in ['generate password', 'create password', 'make password', 'random password', 'strong password']):
         # Extract length if specified
         length = 16
         import re
@@ -3586,29 +3737,29 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # POMODORO TIMER
-    elif any(x in query for x in ['start pomodoro', 'begin pomodoro', 'pomodoro start', 'focus mode', 'start focus']):
+    elif any(has_words(query, x) for x in ['start pomodoro', 'begin pomodoro', 'pomodoro start', 'focus mode', 'start focus']):
         result = start_pomodoro()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['stop pomodoro', 'end pomodoro', 'cancel pomodoro', 'stop focus']):
+    elif any(has_words(query, x) for x in ['stop pomodoro', 'end pomodoro', 'cancel pomodoro', 'stop focus']):
         result = stop_pomodoro()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # DICTATION MODE
-    elif any(x in query for x in ['start dictation', 'begin dictation', 'dictation mode', 'type what i say']):
+    elif any(has_words(query, x) for x in ['start dictation', 'begin dictation', 'dictation mode', 'type what i say']):
         result = start_dictation()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['stop dictation', 'end dictation', 'dictation off']):
+    elif any(has_words(query, x) for x in ['stop dictation', 'end dictation', 'dictation off']):
         result = stop_dictation()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # PROCESS MONITOR
-    elif any(x in query for x in ['running processes', 'what is using ram', 'what is using memory', 'show processes', 'top processes']):
+    elif any(has_words(query, x) for x in ['running processes', 'what is using ram', 'what is using memory', 'show processes', 'top processes']):
         processes = get_running_processes()
         if processes:
             top3 = ", ".join([f"{p['name']} at {p['memory']:.1f}%" for p in processes[:3]])
@@ -3620,7 +3771,7 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("Couldn't get process list. Install psutil package.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['kill process', 'kill app', 'end task', 'close app', 'force close']):
+    elif any(has_words(query, x) for x in ['kill process', 'kill app', 'end task', 'close app', 'force close']):
         # Extract app name
         app_name = query.split('kill ')[-1].split('close ')[-1].split('end ')[-1].strip()
         if kill_process(app_name):
@@ -3630,7 +3781,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # SYSTEM HEALTH
-    elif any(x in query for x in ['system health', 'system status', 'how is my pc', 'pc status', 'computer health', 'check system']):
+    elif any(has_words(query, x) for x in ['system health', 'system status', 'how is my pc', 'pc status', 'computer health', 'check system']):
         health = get_system_health()
         was_interrupted, int_text = speak(health)
         return None, False, was_interrupted, int_text
@@ -3649,7 +3800,7 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("What should I remember? Say 'remember that X is Y'.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['what is my', 'what was my', 'whats my', "what's my", 'recall my']):
+    elif any(has_words(query, x) for x in ['what is my', 'what was my', 'whats my', "what's my", 'recall my']):
         # Extract what to recall
         import re
         match = re.search(r'(?:what is|what was|whats|what\'s|recall) (?:my )?(.+?)(?:\?|$)', query)
@@ -3664,7 +3815,7 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("What would you like me to recall?")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['forget my', 'forget about', 'delete memory']):
+    elif any(has_words(query, x) for x in ['forget my', 'forget about', 'delete memory']):
         import re
         match = re.search(r'forget (?:my |about )?(.+)', query)
         if match:
@@ -3675,21 +3826,21 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("What should I forget?")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['list memories', 'what do you remember', 'show memories', 'all memories']):
+    elif any(has_words(query, x) for x in ['list memories', 'what do you remember', 'show memories', 'all memories']):
         result = list_memories()
         was_interrupted, int_text = speak(result)
         print(result)
         return None, False, was_interrupted, int_text
     
     # CLIPBOARD HISTORY
-    elif any(x in query for x in ['clipboard history', 'past clipboard', 'what did i copy', 'recent copies']):
+    elif any(has_words(query, x) for x in ['clipboard history', 'past clipboard', 'what did i copy', 'recent copies']):
         result = get_clipboard_history()
         was_interrupted, int_text = speak(result)
         print(result)
         return None, False, was_interrupted, int_text
     
     # FILE SEARCH
-    elif any(x in query for x in ['find file', 'search for file', 'where is', 'locate file', 'find my']):
+    elif any(has_words(query, x) for x in ['find file', 'search for file', 'where is', 'locate file', 'find my']):
         # Extract search query
         import re
         match = re.search(r'(?:find|search for|where is|locate)(?: file| my)? (.+)', query)
@@ -3709,7 +3860,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # CONVERSATION EXPORT
-    elif any(x in query for x in ['save conversation', 'export conversation', 'export chat', 'save our chat']):
+    elif any(has_words(query, x) for x in ['save conversation', 'export conversation', 'export chat', 'save our chat']):
         success, result = export_conversation(WORKSPACE)
         if success:
             was_interrupted, int_text = speak(f"Conversation exported to {result}")
@@ -3718,7 +3869,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # SCREEN RECORDING
-    elif any(x in query for x in ['record screen', 'record my screen', 'start recording', 'screen record', 'capture video']):
+    elif any(has_words(query, x) for x in ['record screen', 'record my screen', 'start recording', 'screen record', 'capture video']):
         # Extract duration if specified
         duration = None
         import re
@@ -3735,18 +3886,18 @@ def process_command(query, history, language='en'):
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['stop recording', 'end recording', 'stop screen record']):
+    elif any(has_words(query, x) for x in ['stop recording', 'end recording', 'stop screen record']):
         result = stop_screen_recording()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # WAKE WORD DETECTION
-    elif any(x in query for x in ['enable wake word', 'start wake word', 'always listen', 'enable hey chaos', 'listen for wake word']):
+    elif any(has_words(query, x) for x in ['enable wake word', 'start wake word', 'always listen', 'enable hey chaos', 'listen for wake word']):
         result = start_wake_word_detection()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['disable wake word', 'stop wake word', 'stop always listening', 'disable hey chaos']):
+    elif any(has_words(query, x) for x in ['disable wake word', 'stop wake word', 'stop always listening', 'disable hey chaos']):
         result = stop_wake_word_detection()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
@@ -3754,13 +3905,13 @@ def process_command(query, history, language='en'):
     # ==================== PHASE 6 COMMANDS (FUN & MORE!) ====================
     
     # JOKES
-    elif any(x in query for x in ['tell me a joke', 'tell joke', 'joke please', 'make me laugh', 'say something funny']):
+    elif any(has_words(query, x) for x in ['tell me a joke', 'tell joke', 'joke please', 'make me laugh', 'say something funny']):
         joke = tell_joke()
         was_interrupted, int_text = speak(joke)
         return None, False, was_interrupted, int_text
     
     # WIKIPEDIA
-    elif any(x in query for x in ['wikipedia', 'wiki', 'look up', 'what is a', 'who is', 'tell me about']):
+    elif any(has_words(query, x) for x in ['wikipedia', 'wiki', 'look up', 'what is a', 'who is', 'tell me about']):
         import re
         match = re.search(r'(?:wikipedia|wiki|look up|what is a|what is|who is|tell me about)\s+(.+?)(?:\?|$)', query)
         if match:
@@ -3773,7 +3924,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # REMINDERS
-    elif any(x in query for x in ['remind me', 'set reminder', 'reminder']):
+    elif any(has_words(query, x) for x in ['remind me', 'set reminder', 'reminder']):
         import re
         match = re.search(r'remind me (?:to |about )?(.+?) in (\d+)\s*(minute|min|hour)', query)
         if match:
@@ -3787,13 +3938,13 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("Say 'remind me to [task] in [X] minutes'")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['list reminders', 'show reminders', 'my reminders']):
+    elif any(has_words(query, x) for x in ['list reminders', 'show reminders', 'my reminders']):
         result = list_reminders()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # TODO LIST
-    elif any(x in query for x in ['add todo', 'add task', 'add to list', 'new task']):
+    elif any(has_words(query, x) for x in ['add todo', 'add task', 'add to list', 'new task']):
         import re
         match = re.search(r'(?:add todo|add task|add to list|new task)\s+(.+)', query)
         if match:
@@ -3804,13 +3955,13 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("What task should I add?")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['show todo', 'list todo', 'my todos', 'my tasks', 'todo list', 'task list']):
+    elif any(has_words(query, x) for x in ['show todo', 'list todo', 'my todos', 'my tasks', 'todo list', 'task list']):
         result = list_todos()
         was_interrupted, int_text = speak(result)
         print(result)
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['complete task', 'done task', 'finish task', 'complete todo']):
+    elif any(has_words(query, x) for x in ['complete task', 'done task', 'finish task', 'complete todo']):
         import re
         match = re.search(r'(\d+)', query)
         if match:
@@ -3821,13 +3972,13 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("Which task number?")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['clear completed', 'clear done', 'clean todo']):
+    elif any(has_words(query, x) for x in ['clear completed', 'clear done', 'clean todo']):
         result = clear_todos()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # QR CODE
-    elif any(x in query for x in ['generate qr', 'create qr', 'make qr', 'qr code']):
+    elif any(has_words(query, x) for x in ['generate qr', 'create qr', 'make qr', 'qr code']):
         import re
         match = re.search(r'(?:generate|create|make)\s*qr\s*(?:code)?\s*(?:for|with|of)?\s*(.+)', query)
         if match:
@@ -3843,20 +3994,20 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # SPEED TEST
-    elif any(x in query for x in ['speed test', 'test internet', 'internet speed', 'how fast is my internet']):
+    elif any(has_words(query, x) for x in ['speed test', 'test internet', 'internet speed', 'how fast is my internet']):
         was_interrupted, int_text = speak("Running speed test, please wait...")
         result = internet_speed_test()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # MOTIVATION
-    elif any(x in query for x in ['motivate me', 'motivation', 'inspire me', 'give me a quote', 'inspirational quote', 'i need motivation']):
+    elif any(has_words(query, x) for x in ['motivate me', 'motivation', 'inspire me', 'give me a quote', 'inspirational quote', 'i need motivation']):
         quote = get_motivation()
         was_interrupted, int_text = speak(quote)
         return None, False, was_interrupted, int_text
     
     # RANDOM PICKER
-    elif any(x in query for x in ['pick one', 'choose between', 'pick between', 'random pick', 'choose from']):
+    elif any(has_words(query, x) for x in ['pick one', 'choose between', 'pick between', 'random pick', 'choose from']):
         import re
         match = re.search(r'(?:pick one|choose between|pick between|random pick|choose from)\s*(?:from)?\s*(.+)', query)
         if match:
@@ -3868,13 +4019,13 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # COIN FLIP
-    elif any(x in query for x in ['flip coin', 'flip a coin', 'heads or tails', 'coin flip']):
+    elif any(has_words(query, x) for x in ['flip coin', 'flip a coin', 'heads or tails', 'coin flip']):
         result = flip_coin()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # DICE ROLL
-    elif any(x in query for x in ['roll dice', 'roll a dice', 'roll die', 'throw dice']):
+    elif any(has_words(query, x) for x in ['roll dice', 'roll a dice', 'roll die', 'throw dice']):
         import re
         match = re.search(r'(\d+)\s*(?:sided|sides)', query)
         sides = int(match.group(1)) if match else 6
@@ -3883,7 +4034,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # RANDOM NUMBER
-    elif any(x in query for x in ['random number', 'give me a number', 'pick a number']):
+    elif any(has_words(query, x) for x in ['random number', 'give me a number', 'pick a number']):
         import re
         match = re.search(r'between (\d+) and (\d+)', query)
         if match:
@@ -3896,7 +4047,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # WINDOW SNAPPING
-    elif any(x in query for x in ['snap window', 'window left', 'window right', 'snap left', 'snap right', 'maximize window', 'minimize window']):
+    elif any(has_words(query, x) for x in ['snap window', 'window left', 'window right', 'snap left', 'snap right', 'maximize window', 'minimize window']):
         if 'left' in query:
             result = snap_window('left')
         elif 'right' in query:
@@ -3911,41 +4062,30 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # DARK MODE
-    elif any(x in query for x in ['toggle dark mode', 'dark mode', 'light mode', 'switch theme']):
+    elif any(has_words(query, x) for x in ['toggle dark mode', 'dark mode', 'light mode', 'switch theme']):
         result = toggle_dark_mode()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # SYSTEM CLEANUP
-    elif any(x in query for x in ['empty recycle bin', 'clear recycle bin', 'empty trash']):
-        result = empty_recycle_bin()
-        was_interrupted, int_text = speak(result)
-        return None, False, was_interrupted, int_text
-    
-    elif any(x in query for x in ['clear temp files', 'clean temp', 'delete temp files', 'clear temporary']):
-        result = clear_temp_files()
-        was_interrupted, int_text = speak(result)
-        return None, False, was_interrupted, int_text
-    
-    # IP ADDRESS
-    elif any(x in query for x in ['my ip', 'ip address', 'what is my ip', 'get ip']):
+    elif any(has_words(query, x) for x in ['my ip', 'ip address', 'what is my ip', 'get ip']):
         result = get_ip_address()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # STOPWATCH
-    elif any(x in query for x in ['start stopwatch', 'begin stopwatch', 'stopwatch start']):
+    elif any(has_words(query, x) for x in ['start stopwatch', 'begin stopwatch', 'stopwatch start']):
         result = start_stopwatch()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['stop stopwatch', 'stopwatch stop', 'end stopwatch', 'stopwatch time']):
+    elif any(has_words(query, x) for x in ['stop stopwatch', 'stopwatch stop', 'end stopwatch', 'stopwatch time']):
         result = stop_stopwatch()
         was_interrupted, int_text = speak(result)
         return None, False, was_interrupted, int_text
     
     # HABIT TRACKER
-    elif any(x in query for x in ['track habit', 'log habit', 'did my', 'completed habit']):
+    elif any(has_words(query, x) for x in ['track habit', 'log habit', 'did my', 'completed habit']):
         import re
         match = re.search(r'(?:track habit|log habit|did my|completed habit)\s+(.+)', query)
         if match:
@@ -3956,7 +4096,7 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("Which habit should I track?")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['habit stats', 'my habits', 'show habits', 'habit tracker', 'habit progress']):
+    elif any(has_words(query, x) for x in ['habit stats', 'my habits', 'show habits', 'habit tracker', 'habit progress']):
         result = get_habit_stats()
         was_interrupted, int_text = speak(result)
         print(result)
@@ -3965,7 +4105,7 @@ def process_command(query, history, language='en'):
     # ==================== PHASE 1 COMMANDS ====================
     
     # SCREENSHOT command - save screenshot to workspace
-    elif any(x in query for x in ['take screenshot', 'take a screenshot', 'capture screen', 'screenshot', 'screen capture']):
+    elif any(has_words(query, x) for x in ['take screenshot', 'take a screenshot', 'capture screen', 'screenshot', 'screen capture']):
         was_interrupted, int_text = speak("Taking screenshot...")
         success, filename, filepath = take_screenshot(WORKSPACE)
         if success:
@@ -4013,7 +4153,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # APP LAUNCHER commands
-    elif any(x in query for x in ['open ', 'launch ', 'start ', 'run ']):
+    elif any(has_words(query, x) for x in ['open ', 'launch ', 'start ', 'run ']):
         # Extract app name
         app_name = query
         for prefix in ['open ', 'launch ', 'start ', 'run ']:
@@ -4045,7 +4185,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # QUICK NOTES command
-    elif any(x in query for x in ['take a note', 'take note', 'save note', 'note:', 'remember']):
+    elif any(has_words(query, x) for x in ['take a note', 'take note', 'save note', 'note:', 'remember']):
         # Extract note content
         note_content = query
         for prefix in ['take a note ', 'take note ', 'save note ', 'note: ', 'note ', 'remember ']:
@@ -4064,7 +4204,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # READ NOTES command
-    elif any(x in query for x in ['read notes', 'read my notes', 'show notes', 'what are my notes']):
+    elif any(has_words(query, x) for x in ['read notes', 'read my notes', 'show notes', 'what are my notes']):
         notes = get_recent_notes(5)
         if notes:
             notes_text = "Your recent notes: " + ". Next, ".join(notes)
@@ -4074,7 +4214,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # CALCULATOR command
-    elif any(x in query for x in ['calculate', 'what is', "what's", 'compute', 'math']):
+    elif any(has_words(query, x) for x in ['calculate', 'what is', "what's", 'compute', 'math']):
         # Extract math expression
         expr = query
         for prefix in ['calculate ', "what's ", 'what is ', 'compute ', 'math ']:
@@ -4099,7 +4239,7 @@ def process_command(query, history, language='en'):
     
     # SYSTEM INFO commands
     # Use word boundaries for short words to avoid matching "program" -> "ram"
-    elif any(x in query for x in ['battery', 'cpu', 'memory', 'system info', 'system status']) or \
+    elif any(has_words(query, x) for x in ['battery', 'cpu', 'memory', 'system info', 'system status']) or \
          any(f" {x} " in f" {query} " for x in ['ram']):
         info = get_system_info()
         if 'error' in info:
@@ -4117,7 +4257,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # WINDOW MANAGEMENT commands
-    elif any(x in query for x in ['minimize all', 'show desktop', 'minimize everything']):
+    elif any(has_words(query, x) for x in ['minimize all', 'show desktop', 'minimize everything']):
         manage_window('minimize_all')
         was_interrupted, int_text = speak("Showing desktop.")
         return None, False, was_interrupted, int_text
@@ -4138,30 +4278,13 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # LOCK PC command
-    elif any(x in query for x in ['lock pc', 'lock computer', 'lock screen', 'lock my pc', 'lock my computer']):
+    elif any(has_words(query, x) for x in ['lock pc', 'lock computer', 'lock screen', 'lock my pc', 'lock my computer']):
         was_interrupted, int_text = speak("Locking your PC.")
         time.sleep(0.5)
         lock_pc()
         return None, False, was_interrupted, int_text
     
     # SHUTDOWN/RESTART commands
-    elif 'shutdown' in query:
-        if 'cancel' in query:
-            shutdown_pc('cancel')
-            was_interrupted, int_text = speak("Shutdown cancelled.")
-        else:
-            # Check for delay
-            seconds = parse_time_duration(query) or 60
-            was_interrupted, int_text = speak(f"Shutting down in {seconds} seconds. Say cancel shutdown to stop.")
-            shutdown_pc('shutdown', seconds)
-        return None, False, was_interrupted, int_text
-    
-    elif 'restart' in query or 'reboot' in query:
-        seconds = parse_time_duration(query) or 60
-        was_interrupted, int_text = speak(f"Restarting in {seconds} seconds. Say cancel shutdown to stop.")
-        shutdown_pc('restart', seconds)
-        return None, False, was_interrupted, int_text
-    
     elif 'sleep' in query and ('pc' in query or 'computer' in query or 'put' in query):
         was_interrupted, int_text = speak("Putting computer to sleep.")
         time.sleep(0.5)
@@ -4169,7 +4292,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # CLIPBOARD commands
-    elif any(x in query for x in ['read clipboard', "what's copied", 'what is copied', 'clipboard']):
+    elif any(has_words(query, x) for x in ['read clipboard', "what's copied", 'what is copied', 'clipboard']):
         content = read_clipboard()
         if content:
             # Limit length for speech
@@ -4181,7 +4304,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # TIMER/REMINDER commands
-    elif any(x in query for x in ['set timer', 'set a timer', 'timer for', 'remind me in', 'alert me in']):
+    elif any(has_words(query, x) for x in ['set timer', 'set a timer', 'timer for', 'remind me in', 'alert me in']):
         seconds = parse_time_duration(query)
         if seconds:
             minutes = seconds // 60
@@ -4200,7 +4323,7 @@ def process_command(query, history, language='en'):
     # ==================== PHASE 3 COMMANDS ====================
     
     # WEATHER command
-    elif any(x in query for x in ['weather', "what's the weather", 'how is the weather', 'temperature']):
+    elif any(has_words(query, x) for x in ['weather', "what's the weather", 'how is the weather', 'temperature']):
         # Extract city if mentioned
         city = "Lahore"  # Default
         if ' in ' in query:
@@ -4220,7 +4343,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # NEWS command
-    elif any(x in query for x in ['news', 'headlines', 'top stories', "what's happening"]):
+    elif any(has_words(query, x) for x in ['news', 'headlines', 'top stories', "what's happening"]):
         if OFFLINE_MODE:
             was_interrupted, int_text = speak(OFFLINE_BLOCK_MESSAGE)
             return None, False, was_interrupted, int_text
@@ -4258,7 +4381,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # DEFINE command
-    elif any(x in query for x in ['define ', 'meaning of ', 'what does ', 'what is a ', 'what is an ']):
+    elif any(has_words(query, x) for x in ['define ', 'meaning of ', 'what does ', 'what is a ', 'what is an ']):
         # Extract word
         word = query
         for prefix in ['define ', 'meaning of ', 'what does ', 'what is a ', 'what is an ', 'what is ']:
@@ -4280,7 +4403,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # DAILY BRIEFING command
-    elif any(x in query for x in ['good morning', 'morning briefing', 'daily briefing', 'brief me', 'start my day']):
+    elif any(has_words(query, x) for x in ['good morning', 'morning briefing', 'daily briefing', 'brief me', 'start my day']):
         briefing = get_daily_briefing()
         was_interrupted, int_text = speak(briefing)
         return None, False, was_interrupted, int_text
@@ -4290,7 +4413,7 @@ def process_command(query, history, language='en'):
     # ==================== PHASE 4 COMMANDS ====================
     
     # SOUNDBOARD commands
-    elif any(x in query for x in ['play sound', 'sound effect', 'soundboard', 'play effect']):
+    elif any(has_words(query, x) for x in ['play sound', 'sound effect', 'soundboard', 'play effect']):
         # Extract sound name from query
         sound_name = query
         for trigger in ['play sound ', 'sound effect ', 'soundboard ', 'play effect ', 'play ']:
@@ -4308,13 +4431,13 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("What sound would you like me to play?")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['stop sound', 'stop effect', 'stop soundboard']):
+    elif any(has_words(query, x) for x in ['stop sound', 'stop effect', 'stop soundboard']):
         stop_sound_effect()
         was_interrupted, int_text = speak("Sound stopped.")
         return None, False, was_interrupted, int_text
     
     # WHATSAPP commands
-    elif any(x in query for x in ['send whatsapp', 'whatsapp message', 'message on whatsapp', 'text on whatsapp']):
+    elif any(has_words(query, x) for x in ['send whatsapp', 'whatsapp message', 'message on whatsapp', 'text on whatsapp']):
         # Parse: "send whatsapp to [number] saying [message]"
         # or "whatsapp message [number] [message]"
         phone = None
@@ -4346,17 +4469,17 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
 
     # MEDIA CONTROL commands
-    elif any(x in query for x in ['play music', 'pause music', 'resume music', 'play', 'pause']):
+    elif any(has_words(query, x) for x in ['play music', 'pause music', 'resume music', 'play', 'pause']):
         media_control('play')
         was_interrupted, int_text = speak("Toggling playback.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['next song', 'next track', 'skip song', 'skip track']):
+    elif any(has_words(query, x) for x in ['next song', 'next track', 'skip song', 'skip track']):
         media_control('next')
         was_interrupted, int_text = speak("Playing next track.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['previous song', 'previous track', 'last song', 'go back']):
+    elif any(has_words(query, x) for x in ['previous song', 'previous track', 'last song', 'go back']):
         media_control('previous')
         was_interrupted, int_text = speak("Playing previous track.")
         return None, False, was_interrupted, int_text
@@ -4367,7 +4490,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # CUSTOM MACRO commands
-    elif any(x in query for x in ['morning routine', 'start morning', 'do morning routine']):
+    elif any(has_words(query, x) for x in ['morning routine', 'start morning', 'do morning routine']):
         success, error = run_macro('morning routine')
         if not success:
             was_interrupted, int_text = speak(error)
@@ -4375,7 +4498,7 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("Morning routine complete.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['work mode', 'enter work mode', 'start work', 'work time']):
+    elif any(has_words(query, x) for x in ['work mode', 'enter work mode', 'start work', 'work time']):
         success, error = run_macro('work mode')
         if not success:
             was_interrupted, int_text = speak(error)
@@ -4383,7 +4506,7 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("Work mode activated.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['relax mode', 'relaxation mode', 'chill mode', 'time to relax']):
+    elif any(has_words(query, x) for x in ['relax mode', 'relaxation mode', 'chill mode', 'time to relax']):
         success, error = run_macro('relax mode')
         if not success:
             was_interrupted, int_text = speak(error)
@@ -4391,7 +4514,7 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak("Relax mode activated. Enjoy!")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['night mode', 'bedtime', 'sleep mode', 'going to sleep']):
+    elif any(has_words(query, x) for x in ['night mode', 'bedtime', 'sleep mode', 'going to sleep']):
         success, error = run_macro('night mode')
         if not success:
             was_interrupted, int_text = speak(error)
@@ -4402,7 +4525,7 @@ def process_command(query, history, language='en'):
     # ==================== END PHASE 4 COMMANDS ====================
     
     # ANTIGRAVITY SELF-UPDATE commands - upgrade, enhance, improve, self update
-    elif any(x in query for x in ['self update', 'upgrade yourself', 'enhance yourself', 'improve yourself', 
+    elif any(has_words(query, x) for x in ['self update', 'upgrade yourself', 'enhance yourself', 'improve yourself', 
                                     'update yourself', 'ask antigravity', 'tell antigravity',
                                     'make yourself', 'learn to', 'learn how to', 'add feature',
                                     'give yourself', 'ask anti gravity', 'tell anti gravity']):
@@ -4431,7 +4554,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # CONFIRMATION for Antigravity request
-    elif awaiting_confirmation and any(x in query for x in ['yes', 'go ahead', 'confirm', 'proceed', 'do it']):
+    elif awaiting_confirmation and any(has_words(query, x) for x in ['yes', 'go ahead', 'confirm', 'proceed', 'do it']):
         awaiting_confirmation = False
         
         if not pending_antigravity_request:
@@ -4463,14 +4586,14 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # CANCEL Antigravity request
-    elif awaiting_confirmation and any(x in query for x in ['no', 'cancel', 'nevermind', 'forget it']):
+    elif awaiting_confirmation and any(has_words(query, x) for x in ['no', 'cancel', 'nevermind', 'forget it']):
         awaiting_confirmation = False
         pending_antigravity_request = None
         was_interrupted, int_text = speak("Request cancelled.")
         return None, False, was_interrupted, int_text
     
     # READ ANTIGRAVITY RESPONSE
-    elif any(x in query for x in ['read response', 'read antigravity', 'what did antigravity say', 
+    elif any(has_words(query, x) for x in ['read response', 'read antigravity', 'what did antigravity say', 
                                    'check response', 'antigravity response', 'what does antigravity say']):
         was_interrupted, int_text = speak("Reading Antigravity's response, please wait...")
         print("\n[Scanning screen and reading response...]")
@@ -4481,7 +4604,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # FIND ANTIGRAVITY WINDOW (test command)
-    elif any(x in query for x in ['find antigravity', 'open antigravity', 'switch to antigravity', 'go to antigravity']):
+    elif any(has_words(query, x) for x in ['find antigravity', 'open antigravity', 'switch to antigravity', 'go to antigravity']):
         if find_antigravity_window():
             was_interrupted, int_text = speak("Found and focused VS Code with Antigravity.")
         else:
@@ -4621,50 +4744,21 @@ def process_command(query, history, language='en'):
             was_interrupted, int_text = speak(f"Sorry, I couldn't list the files. Error: {e}")
             return None, False, was_interrupted, int_text
     
-    # DELETE FILE command (with safety)
-    elif 'delete file' in query:
-        try:
-            filename = query.replace('delete file', '').replace('called', '').replace('named', '').strip()
-            if not filename:
-                was_interrupted, int_text = speak("Please specify a filename to delete.")
-                return None, False, was_interrupted, int_text
-            
-            filepath = os.path.join(WORKSPACE, filename)
-            if not os.path.exists(filepath) and '.' not in filename:
-                filepath = os.path.join(WORKSPACE, filename + '.txt')
-            
-            # Safety: Verify path is within workspace
-            if not is_safe_path(filepath):
-                was_interrupted, int_text = speak("Sorry, I can only delete files within the workspace folder.")
-                return None, False, was_interrupted, int_text
-            
-            if os.path.exists(filepath):
-                os.remove(filepath)
-                was_interrupted, int_text = speak(f"File {filename} has been deleted from workspace.")
-                print(f"[Deleted: {filepath}]")
-            else:
-                was_interrupted, int_text = speak(f"Sorry, I couldn't find the file {filename} in workspace.")
-            return None, False, was_interrupted, int_text
-        except Exception as e:
-            was_interrupted, int_text = speak(f"Sorry, I couldn't delete the file. Error: {e}")
-            return None, False, was_interrupted, int_text
-    
-    # TEXT MODE - switch to text-only responses
-    elif any(x in query for x in ['text mode', 'switch to text', 'text only']):
+    elif any(has_words(query, x) for x in ['text mode', 'switch to text', 'text only']):
         voice_mode = False
         print("[MODE: Text Only - Voice disabled]")
         speak("Text mode activated. I will respond with text only.")
         return None, False, False, None
     
     # VOICE MODE - turn voice back on
-    elif any(x in query for x in ['voice mode', 'turn on voice', 'enable voice', 'start talking']):
+    elif any(has_words(query, x) for x in ['voice mode', 'turn on voice', 'enable voice', 'start talking']):
         voice_mode = True
         print("[MODE: Voice Enabled]")
         speak("Voice mode activated. I will speak my responses again.", force_voice=True)
         return None, False, False, None
     
     # URDU MODE - switch to Roman Urdu input/output with Urdu voice
-    elif any(x in query for x in ['switch urdu', 'urdu mode', 'switch to urdu', 'urdu mein', 'speak urdu', 'talk in urdu', 'talk to me in urdu']):
+    elif any(has_words(query, x) for x in ['switch urdu', 'urdu mode', 'switch to urdu', 'urdu mein', 'speak urdu', 'talk in urdu', 'talk to me in urdu']):
         urdu_mode = True
         current_language = 'ur'
         current_voice = VOICE_MAP['urdu'] # Default to Urdu Male
@@ -4673,7 +4767,7 @@ def process_command(query, history, language='en'):
         return None, False, False, None
     
     # ENGLISH MODE - switch back to English
-    elif any(x in query for x in ['switch english', 'english mode', 'switch to english']):
+    elif any(has_words(query, x) for x in ['switch english', 'english mode', 'switch to english']):
         urdu_mode = False
         current_language = 'en'
         current_voice = VOICE_MAP['american'] # Default to American
@@ -4682,7 +4776,7 @@ def process_command(query, history, language='en'):
         return None, False, False, None
     
     # ACCENT SWITCHING - Universal
-    elif any(x in query for x in ['change accent', 'switch accent', 'change voice', 'switch voice', 'change gender']):
+    elif any(has_words(query, x) for x in ['change accent', 'switch accent', 'change voice', 'switch voice', 'change gender']):
         
         # Check for specific target accent
         target_found = False
@@ -4708,7 +4802,7 @@ def process_command(query, history, language='en'):
         return None, False, False, None
 
     # STOP talking (reinitialize engine to prevent voice from breaking)
-    elif any(x in query for x in ['stop', 'halt', 'shut up', 'quiet']):
+    elif any(has_words(query, x) for x in ['stop', 'halt', 'shut up', 'quiet']):
         global engine
         engine.stop()
         # Reinitialize engine to prevent permanent voice loss
@@ -4722,7 +4816,7 @@ def process_command(query, history, language='en'):
     # ==================== MEDIA CONTROL COMMANDS ====================
     
     # Play/Pause music
-    elif any(x in query for x in ['play music', 'pause music', 'play pause', 'resume music', 'play song', 'pause song']):
+    elif any(has_words(query, x) for x in ['play music', 'pause music', 'play pause', 'resume music', 'play song', 'pause song']):
         success, result = media_control('playpause')
         if success:
             was_interrupted, int_text = speak("Done!")
@@ -4731,7 +4825,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # Next song
-    elif any(x in query for x in ['next song', 'skip song', 'next track', 'skip track', 'play next']):
+    elif any(has_words(query, x) for x in ['next song', 'skip song', 'next track', 'skip track', 'play next']):
         success, result = media_control('next')
         if success:
             was_interrupted, int_text = speak("Playing next track.")
@@ -4740,7 +4834,7 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # Previous song
-    elif any(x in query for x in ['previous song', 'last song', 'previous track', 'go back', 'play previous']):
+    elif any(has_words(query, x) for x in ['previous song', 'last song', 'previous track', 'go back', 'play previous']):
         success, result = media_control('previous')
         if success:
             was_interrupted, int_text = speak("Playing previous track.")
@@ -4749,24 +4843,24 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # Volume control
-    elif any(x in query for x in ['volume up', 'increase volume', 'louder']):
+    elif any(has_words(query, x) for x in ['volume up', 'increase volume', 'louder']):
         success, result = media_control('volumeup')
         was_interrupted, int_text = speak("Volume increased.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['volume down', 'decrease volume', 'quieter', 'lower volume']):
+    elif any(has_words(query, x) for x in ['volume down', 'decrease volume', 'quieter', 'lower volume']):
         success, result = media_control('volumedown')
         was_interrupted, int_text = speak("Volume decreased.")
         return None, False, was_interrupted, int_text
     
-    elif any(x in query for x in ['mute', 'unmute', 'mute volume']):
+    elif any(has_words(query, x) for x in ['mute', 'unmute', 'mute volume']):
         success, result = media_control('mute')
         was_interrupted, int_text = speak("Toggled mute.")
         return None, False, was_interrupted, int_text
     
     # ==================== CLOSE APP COMMANDS ====================
     
-    elif any(x in query for x in ['close', 'kill', 'stop', 'end', 'terminate', 'quit', 'exit']) and not any(x in query for x in ['chaos', 'yourself', 'exit chaos']):
+    elif any(has_words(query, x) for x in ['close', 'kill', 'stop', 'end', 'terminate', 'quit', 'exit']) and not any(has_words(query, x) for x in ['chaos', 'yourself', 'exit chaos']):
         # Extract app name
         app_triggers = ['close', 'kill', 'stop', 'end', 'terminate', 'quit', 'exit']
         app_name = query
@@ -4817,7 +4911,7 @@ def process_command(query, history, language='en'):
         return None, False, False, None
     
     # Time
-    elif 'time' in query:
+    elif has_words(query, 'time'):
         now = datetime.datetime.now().strftime("%I:%M %p")
         was_interrupted, int_text = speak(f"It's {now}")
         return None, False, was_interrupted, int_text
@@ -4826,7 +4920,7 @@ def process_command(query, history, language='en'):
     # CHAOS responds directly for things it knows - no need for Ollama
     
     # Greetings - CHAOS responds personally
-    elif any(x in query for x in ['hello', 'hi', 'hey', 'hi chaos', 'hello chaos', 'good morning', 'good evening', 'good afternoon', 'good night']):
+    elif any(has_words(query, x) for x in ['hello', 'hi', 'hey', 'hi chaos', 'hello chaos', 'good morning', 'good evening', 'good afternoon', 'good night']):
         import random
         greetings = [
             "Hello there! I'm CHAOS, at your service.",
@@ -4839,12 +4933,12 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # Identity questions - WHO is CHAOS
-    elif any(x in query for x in ['who are you', 'what are you', 'whats your name', "what's your name", 'your name', 'introduce yourself']):
-        was_interrupted, int_text = speak("I'm CHAOS - Command Handling AI Operating System. I'm your personal AI assistant, created to help you with tasks, answer questions, and make your life easier. I have my own personality, but I can also consult my AI brain when I need deeper knowledge.")
+    elif any(has_words(query, x) for x in ['who are you', 'what are you', 'whats your name', "what's your name", 'your name', 'introduce yourself']):
+        was_interrupted, int_text = speak("I'm CHAOS - Command Handling AI Operations Software. I'm your personal AI assistant, created to help you with tasks, answer questions, and make your life easier. I have my own personality, but I can also consult my AI brain when I need deeper knowledge.")
         return None, False, was_interrupted, int_text
     
     # How are you - CHAOS personality
-    elif any(x in query for x in ['how are you', 'how do you feel', 'how are you doing', 'are you okay', 'you good']):
+    elif any(has_words(query, x) for x in ['how are you', 'how do you feel', 'how are you doing', 'are you okay', 'you good']):
         import random
         responses = [
             "I'm doing great! All systems running smoothly.",
@@ -4857,12 +4951,12 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # What can you do - CHAOS capabilities
-    elif any(x in query for x in ['what can you do', 'help me', 'what are your features', 'what do you do', 'your capabilities']):
+    elif any(has_words(query, x) for x in ['what can you do', 'help me', 'what are your features', 'what do you do', 'your capabilities']):
         was_interrupted, int_text = speak("I can control your system, take screenshots, record your screen, manage files, set reminders, track habits, tell jokes, generate passwords, monitor processes, and much more! Say 'menu' to see all my features. If you have complex questions, I can also consult my AI brain for deeper answers.")
         return None, False, was_interrupted, int_text
     
     # Compliments - CHAOS personality
-    elif any(x in query for x in ['youre cool', "you're cool", 'youre awesome', "you're awesome", 'good job', 'well done', 'nice', 'love you', 'youre the best', "you're the best"]):
+    elif any(has_words(query, x) for x in ['youre cool', "you're cool", 'youre awesome', "you're awesome", 'good job', 'well done', 'nice', 'love you', 'youre the best', "you're the best"]):
         import random
         responses = [
             "Thank you! I try my best to be helpful.",
@@ -4874,23 +4968,14 @@ def process_command(query, history, language='en'):
         return None, False, was_interrupted, int_text
     
     # Asking Ollama explicitly (Overrides toggle)
-    elif any(x in query for x in ['ask ollama', 'ask ai', 'ask your brain', 'consult ai', 'deep question']):
+    elif any(has_words(query, x) for x in ['ask ollama', 'ask ai', 'ask your brain', 'consult ai', 'deep question']):
         # User explicitly wants Ollama
         actual_query = query.replace('ask ollama', '').replace('ask ai', '').replace('ask your brain', '').replace('consult ai', '').replace('deep question', '').strip()
         if not actual_query:
             was_interrupted, int_text = speak("What would you like me to ask my AI brain about?")
             return None, False, was_interrupted, int_text
         
-        print(f"[🧠 OLLAMA] Consulting AI brain about: {actual_query}")
-        was_interrupted, int_text = speak("Let me consult my AI brain...")
-        answer = ask_ollama(actual_query, history, language)
-        print(f"[🧠 OLLAMA Response]: {answer[:100]}...")
-        
-        # Add to context (persisted for the next session)
-        remember_exchange(actual_query, answer)
-
-        was_interrupted, int_text = speak(answer)
-        return None, False, was_interrupted, int_text
+        return ai_reply(actual_query, language)
     
     # ==================== OLLAMA FALLBACK (Complex Questions) ====================
     # For complex/unknown questions, ask Ollama but make it clear
@@ -4905,16 +4990,7 @@ def process_command(query, history, language='en'):
                 was_interrupted, int_text = speak("My AI brain is currently disabled. Enable it in the menu to ask complex questions.")
                 return None, False, was_interrupted, int_text
 
-            print(f"[🧠 OLLAMA] Consulting AI brain (Model: {ollama_model})...")
-            print("[This is my AI brain responding, not CHAOS directly]")
-            was_interrupted, int_text = speak("Let me think about that...")
-            answer = ask_ollama(query, history, language)
-            
-            # Add to context (persisted for the next session)
-            remember_exchange(query, answer)
-
-            # Prefix to make it clear this is from Ollama
-            print(f"[🧠 OLLAMA says]: {answer}")
+            return ai_reply(raw_query or query, language)
         else:
             # For non-questions, try to give a direct CHAOS response first
             import random
@@ -4925,59 +5001,6 @@ def process_command(query, history, language='en'):
             ]
             was_interrupted, int_text = speak(random.choice(confused))
             return None, False, was_interrupted, int_text
-        
-        print(f"[DEBUG] Ollama replied: {answer[:50]}...")
-        
-
-        
-        # Check for Command Injection [CMD:command_name]
-        cmd_match = re.search(r'\[CMD:([a-zA-Z0-9_]+)\]', answer)
-        if cmd_match:
-            command = cmd_match.group(1)
-            # Remove command tag from spoken text
-            clean_answer = answer.replace(cmd_match.group(0), "").strip()
-            was_interrupted, int_text = speak(clean_answer)
-            
-            print(f"[Injecting Command: {command}]")
-            
-            # Execute injected command
-            if command == 'play_music':
-                media_control('play')
-            elif command == 'stop_music':
-                media_control('stop')
-            elif command == 'next_song':
-                media_control('next')
-            elif command == 'open_youtube':
-                if not open_website("https://youtube.com", "YouTube"):
-                    speak(OFFLINE_BLOCK_MESSAGE)
-            elif command == 'open_google':
-                if not open_website("https://google.com", "Google"):
-                    speak(OFFLINE_BLOCK_MESSAGE)
-            elif command == 'system_info':
-                 # Recursive call to process system info triggers manually or just call function? 
-                 # Recursion is safest for full output logic, but careful of infinite loops.
-                 # Let's simple-call the logic:
-                 info = get_system_info()
-                 parts = [f"Battery: {info.get('battery')}%"]
-                 if 'ram_used' in info: parts.append(f"RAM: {info['ram_used']}%")
-                 speak(", ".join(parts))
-            elif command == 'weather':
-                 weather = get_weather("Lahore")
-                 speak(weather if weather else OFFLINE_BLOCK_MESSAGE if OFFLINE_MODE else "Sorry, I couldn't get the weather.")
-            elif command == 'scan_screen':
-                 speak("Scanning screen...")
-                 speak(scan_screen())
-            elif command == 'antigravity':
-                 speak("What should I write to Antigravity?") 
-                 # This handles the case where Ollama triggered it but didn't pass arguments.
-                 # The 'extract_feature_request' logic usually handles the direct command.
-                 # This is a fallback if Ollama decides to use the token.
-                 pass 
-                 
-        else:
-            was_interrupted, int_text = speak(answer)
-            
-        return None, False, was_interrupted, int_text
 
 RAM_LIMIT_MB = 1024  # NFR-04: CHAOS's own background process stays under 1 GB
 
@@ -4997,14 +5020,14 @@ def report_memory_usage():
     print(f"[Memory] CHAOS is using {mb:.0f} MB of RAM ({status} the {RAM_LIMIT_MB} MB limit)")
 
 def main():
-    global is_awake, type_input_mode, command_started_at
+    global is_awake, type_input_mode, command_started_at, raw_query
     
     # Open the local database and restore last session's preferences and context (BR-04)
     get_db()
     load_preferences()
     
     print("\n" + "=" * 70)
-    print("  C.H.A.O.S. - Command Handling AI Operating System v2.1")
+    print("  C.H.A.O.S. - Command Handling AI Operations Software v2.1")
     print("  " + "-" * 66)
     print("  ⌨️  INPUT MODES:")
     print("    'type mode' - Switch to keyboard input (can't hear you? use this!)")
@@ -5046,6 +5069,7 @@ def main():
     # Preload AI model so first response is fast
     warmup_ollama()
     
+    start_reminder_loop()
     history = None  # conversation history now lives in the local database
     time.sleep(1) # Wait for audio system to initialize
     speak("CHAOS is now active. All systems ready.", allow_interrupt=False, force_voice=True)
@@ -5080,6 +5104,7 @@ def main():
         if not query:
             continue
         
+        raw_query, query = query, query.lower()
         # FR-04: every command is saved to the local database
         log_conversation('user', query, lang)
         
@@ -5121,6 +5146,8 @@ def main():
         if was_interrupted and interrupted_query:
             pending_query = interrupted_query
             pending_lang = 'en'  # Interrupts are usually quick English commands
+
+chaos_commands.bind(sys.modules[__name__])
 
 if __name__ == "__main__":
     main()

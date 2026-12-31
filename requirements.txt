@@ -26,6 +26,18 @@ keyboard==0.13.5
 # Local LLM (Ollama on localhost)
 requests==2.32.3
 
+# Desktop interface: local server on 127.0.0.1, shown in an Edge app window
+fastapi==0.115.12
+uvicorn==0.34.2
+websockets==17.1
+
+# Encrypted exports, and the optional online voices (used only when the user turns them on)
+cryptography==51.0.1
+edge-tts==7.2.7
+
+# Tests: py -3.11 -m pytest tests -q
+pytest==9.1.1
+
 # Extras: screen recording, QR codes, tray launcher
 mss==10.2.0
 opencv-python==5.0.0.93

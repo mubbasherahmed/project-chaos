@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C.H.A.O.S.</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+
+<!-- Screen 1: splash / boot verification -->
+<div id="splash">
+  <div class="splash-inner">
+    <div class="splash-logo" role="img" aria-label="C.H.A.O.S. logo"></div>
+    <div class="splash-title">C.H.A.O.S.</div>
+    <div class="splash-sub">COMMAND HANDLING AI OPERATIONS SOFTWARE</div>
+    <div class="splash-track"><div class="splash-fill" id="splash-fill"></div></div>
+    <div class="splash-status" id="splash-status">Initializing Neural Core...</div>
+  </div>
+</div>
+
+<!-- Screen 2: local PIN gate -->
+<div id="lock" hidden>
+  <form class="lock-card" id="lock-form" autocomplete="off">
+    <span class="pill-ok">100% Offline • PBKDF2-SHA256 Protected</span>
+    <div class="lock-icon" aria-hidden="true">🔒</div>
+    <h1>C.H.A.O.S. Session Locked</h1>
+    <p>Enter your 4 to 6 digit Local PIN to access stored facts, notes, and chat history.</p>
+    <input class="pin-input" id="pin" type="password" inputmode="numeric" maxlength="6" placeholder="• • • •" aria-label="PIN">
+    <div class="lock-error" id="lock-error" role="alert"></div>
+    <button class="lock-btn" type="submit">Authenticate Local Session</button>
+    <div class="lock-foot">Microphone listening is suspended while locked.<br>5 failed attempts trigger a 60-second local lockout.</div>
+  </form>
+</div>
+
+<div id="app">
+  <aside id="side">
+    <div class="side-head">
+      <div class="logo" aria-hidden="true"></div>
+      <span class="brand">C.H.A.O.S.</span>
+      <button class="icon-btn" data-act="toggle-side" title="Hide sidebar (Ctrl+B)" data-icon="panel"></button>
+    </div>
+    <nav class="side-scroll" id="nav"></nav>
+    <div class="side-foot">
+      <div class="avatar" id="avatar">ME</div>
+      <span class="user" id="user-name">Device Owner</span>
+      <button class="icon-btn" data-act="settings" title="Settings (Ctrl+,)" data-icon="settings"></button>
+    </div>
+  </aside>
+
+  <main id="main">
+    <header id="bar">
+      <button class="icon-btn" id="show-side" data-act="toggle-side" title="Show sidebar (Ctrl+B)" data-icon="panel"></button>
+      <button class="bar-btn hub" data-act="hub" title="Command Hub (Ctrl+K)"><span data-icon="zap"></span>Command Hub</button>
+      <button class="bar-btn" data-view="desktop" title="Desktop View"><span data-icon="grid"></span>Desktop View</button>
+      <div id="bar-title">C.H.A.O.S. Chat</div>
+      <div class="bar-stats">
+        <span class="opt" title="CPU"><span data-icon="cpu"></span><b id="st-cpu">-</b> %</span>
+        <span class="opt" title="System RAM"><span data-icon="memory"></span><b id="st-ram">-</b> %</span>
+        <span class="opt" id="st-bat-wrap" title="Battery"><span data-icon="battery"></span><b id="st-bat">-</b></span>
+        <span class="core" id="st-core">Local Core (Offline)</span>
+      </div>
+      <button class="lock-chip" data-act="lock" title="Lock (Ctrl+L)">🔒 Lock</button>
+    </header>
+    <div id="banners"></div>
+    <div id="views"></div>
+  </main>
+</div>
+
+<div id="modal-root"></div>
+<div id="toast" role="status"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

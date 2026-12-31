@@ -1,25 +1,44 @@
 """
-C.H.A.O.S. Control Panel - desktop application.
+C.H.A.O.S. desktop application.
 
-A graphical front end for the CHAOS engine (CHAOS.py). The engine still does all the
-work (speech recognition, OS control, the local AI, True Sight, the database); this file
-adds the 9 screens designed in Deliverable 4 and runs the engine on background threads:
+The interface designed in Deliverable 4 (Section 6, Screens 1 to 11) is an HTML front end
+(web/) served by a small FastAPI server bound to 127.0.0.1 and shown in its own desktop
+window (Microsoft Edge in app mode, which ships with Windows 10/11). The engine (CHAOS.py)
+still does all the work: speech recognition, OS control, the local AI, True Sight and the
+SQLite database (chaos_vault.py). chaos_commands.py holds the exact commands and safety gates.
 
-    S1 Unlock (local PIN)       S4 True Sight          S7 Settings (admin)
-    S2 Dashboard                S5 Productivity        S8 Performance (admin)
-    S3 Conversation             S6 Memory and History  S9 Error and empty-state banners
-    + a System Check screen that finds Ollama and downloads the AI model on first run.
+    Screen 1  Splash / boot check        Screen 7  Tasks
+    Screen 2  Local PIN lock             Screen 8  Reminders (empty state)
+    Screen 3  Landing hub                Screen 9  Settings: voice persona
+    Screen 4  Chat + True Sight          Screen 10 Settings: permissions (privacy red-lines)
+    Screen 5  Command Hub                Screen 11 Settings: benchmark / system scan
+    Screen 6  Overlay modes
+
+Security (Deliverable 4, Section 5.2):
+  * the server listens on 127.0.0.1 only, never on the network;
+  * every /api call must carry a random per-launch token (X-Chaos-Token) and come from the
+    app's own origin, so other websites can't drive CHAOS through the browser;
+  * the Host header must be 127.0.0.1/localhost (blocks DNS-rebinding);
+  * shutdown, restart, deleting and erasing wait up to 30 s for a yes, and nothing goes online
+    until the user allows it;
+  * the PIN is a salted PBKDF2-HMAC-SHA256 hash (600,000 iterations); while locked the
+    microphone is off and the API refuses everything except unlocking.
 
 Run:  py -3.11 chaos_app.py      (or the packaged CHAOS.exe)
 """
+import asyncio
 import collections
+from contextlib import asynccontextmanager
+import ctypes
 import datetime
 import hashlib
 import json
 import os
+import platform
 import queue
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -27,9 +46,9 @@ import time
 import webbrowser
 
 # ---------------------------------------------------------------- console capture
-# The engine prints status lines. A windowed .exe has no console, so keep them in
-# memory and show them on the Performance screen's activity log.
-LOG_LINES = collections.deque(maxlen=400)
+# The engine prints status lines. A windowed .exe has no console, so keep them in memory
+# for the Timeline and Desktop View activity log.
+LOG_LINES = collections.deque(maxlen=600)
 
 
 class _UIStream:
@@ -47,7 +66,7 @@ class _UIStream:
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
             if line.strip():
-                LOG_LINES.append(f"{time.strftime('%H:%M:%S')}  {line}")
+                LOG_LINES.append((time.time(), line.strip()))
         return len(text)
 
     def flush(self):
@@ -60,56 +79,37 @@ class _UIStream:
     def reconfigure(self, **kwargs):  # the engine calls this on Windows
         pass
 
+    def isatty(self):
+        return False
+
 
 sys.stdout = _UIStream(sys.stdout)
 sys.stderr = _UIStream(sys.stderr)
 
-import tkinter as tk  # noqa: E402
-import customtkinter as ctk  # noqa: E402
-
 import CHAOS as E  # noqa: E402  (the engine)
+import chaos_commands  # noqa: E402
+import chaos_tools  # noqa: E402
 
-# ---------------------------------------------------------------- look and feel
-ctk.set_appearance_mode("system")
-ctk.set_default_color_theme("blue")
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
+import uvicorn  # noqa: E402
 
-BG = ("#eef1f6", "#0f131a")
-WIN = ("#ffffff", "#161b24")
-PANEL = ("#f6f8fb", "#1c2330")
-LINE = ("#d5dbe5", "#2c3544")
-INK = ("#18202c", "#e6ebf3")
-MUTE = ("#5b6677", "#9aa6b8")
-ACCENT = ("#2f5bd3", "#7fa2ff")
-ACCENT_HOVER = ("#264bb0", "#6b8fef")
-ACCENT_SOFT = ("#e3eafc", "#1f2b47")
-GOOD = ("#1f7a4d", "#5fd19a")
-WARN = ("#9a6400", "#f0b955")
-WARN_SOFT = ("#fdf2dc", "#3a2f17")
-BAD = ("#b4232c", "#ff7b82")
-BAD_SOFT = ("#fbe9ea", "#3a1d22")
-INFO_SOFT = ("#e3eafc", "#1f2b47")
-
-FONT = "Segoe UI"
-
-
-def F(size=13, weight="normal"):
-    return ctk.CTkFont(family=FONT, size=size, weight=weight)
-
-
-def col(pair):
-    """Pick the light or dark value for plain Tk widgets (canvases)."""
-    return pair[1] if ctk.get_appearance_mode() == "Dark" else pair[0]
-
-
-def resource(name):
-    return os.path.join(E.RES_DIR, name)
-
-
-# ---------------------------------------------------------------- helpers: Ollama, PIN
+WEB_DIR = os.path.join(E.RES_DIR, "web")
+HOST = "127.0.0.1"
+PREFERRED_PORT = 8000
+TOKEN = secrets.token_urlsafe(32)
+SESSION_FILE = os.path.join(E.APP_DIR, ".chaos_session")
 OLLAMA = E.ollama_api_url.replace("/api/chat", "")
 DEFAULT_MODEL = "llama3.2"
+PIN_ITERATIONS = 600_000
+PERSONAS = ["butler", "jarvis", "friday", "alfred", "professional", "casual", "wizard", "narrator", "female", "male"]
+DEFAULT_REDLINES = {".SSH-Keys": True, ".Environment-Variables": True, ".Local-Credentials": True,
+                    ".Browser-History": True, ".Temporary-System-Files": True}
+MODULES = ["search", "brain", "timeline", "reminders", "calendar", "compare", "analysis", "library",
+           "notes", "tasks", "habits", "overlay", "sessions"]
 
 
+# ---------------------------------------------------------------- helpers: Ollama, PIN, system
 def ollama_models():
     """Installed model names, or None if Ollama is not reachable."""
     try:
@@ -144,18 +144,24 @@ def start_ollama(wait=20):
 
 
 def has_model(models, name):
-    return any(m == name or m.split(":")[0] == name for m in (models or []))
+    return bool({name, name + ":latest"} & set(models or []))  # a bare name means the ":latest" tag
 
 
-def pin_record(pin, salt=None):
+def pin_record(pin, salt=None, iterations=PIN_ITERATIONS):
     salt = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), 200_000).hex()
-    return {"salt": salt, "hash": digest}
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), iterations).hex()
+    return {"salt": salt, "hash": digest, "iter": iterations}
 
 
 def pin_matches(pin):
     rec = E.setting_get("pin_hash")
-    return bool(rec) and secrets.compare_digest(pin_record(pin, rec["salt"])["hash"], rec["hash"])
+    if not rec:
+        return False
+    iterations = rec.get("iter", 200_000)  # PINs saved by v1.0.0 used 200,000 rounds
+    ok = secrets.compare_digest(pin_record(pin, rec["salt"], iterations)["hash"], rec["hash"])
+    if ok and iterations != PIN_ITERATIONS:
+        E.setting_set("pin_hash", pin_record(pin))  # upgrade the stored hash to 600,000 rounds
+    return ok
 
 
 def fmt_mmss(seconds):
@@ -163,14 +169,195 @@ def fmt_mmss(seconds):
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
 
 
+def display_name():
+    name = E.setting_get("display_name")
+    if name:
+        return name
+    try:
+        return os.getlogin()
+    except Exception:
+        return os.environ.get("USERNAME", "Device Owner")
+
+
+def battery():
+    try:
+        import psutil
+        b = psutil.sensors_battery()
+        if b:
+            return {"percent": round(b.percent), "plugged": bool(b.power_plugged)}
+    except Exception:
+        pass
+    return None
+
+
+def gpu_info():
+    """Name and VRAM of the main graphics card (NVIDIA via nvidia-smi, else Windows' report)."""
+    smi = shutil.which("nvidia-smi") or r"C:\Windows\System32\nvidia-smi.exe"
+    if os.path.isfile(smi):
+        try:
+            out = subprocess.run([smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=6,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+            if out:
+                name, mem = [x.strip() for x in out.splitlines()[0].split(",")]
+                return {"name": name, "vram_gb": round(float(mem) / 1024, 1)}
+        except Exception:
+            pass
+    try:
+        ps = ("Get-CimInstance Win32_VideoController | Sort-Object AdapterRAM -Descending | "
+              "Select-Object -First 1 Name,AdapterRAM | ConvertTo-Json")
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                             timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        d = json.loads(out)
+        ram = (d.get("AdapterRAM") or 0) / 1024 ** 3  # Windows caps this at 4 GB on many cards
+        return {"name": d.get("Name", "Unknown GPU"), "vram_gb": round(ram, 1)}
+    except Exception:
+        return {"name": "Unknown GPU", "vram_gb": 0}
+
+
+_voice_names = {}
+
+
+def sapi_voice_names():
+    """Installed Windows SAPI voices by gender, e.g. {'Male': 'Microsoft David', ...}."""
+    if _voice_names:
+        return _voice_names
+    try:
+        import comtypes
+        import comtypes.client
+        comtypes.CoInitialize()
+        for t in comtypes.client.CreateObject("SAPI.SpVoice").GetVoices():
+            try:
+                g = t.GetAttribute("Gender")
+            except Exception:
+                g = ""
+            name = t.GetDescription().split(" - ")[0]
+            _voice_names.setdefault(g or "Male", name)
+            _voice_names.setdefault("all", [])
+            _voice_names["all"].append(name)
+    except Exception as e:
+        print(f"[Voices] Couldn't list SAPI voices: {e}")
+    return _voice_names
+
+
+def persona_voice(key):
+    style = E.VOICE_MAP.get(key, E.current_voice)
+    gender, rate = E.resolve_local_voice(style)
+    names = sapi_voice_names()
+    return {"gender": gender, "rate": rate, "voice": names.get(gender) or names.get("Male") or "Default voice"}
+
+
+# ---------------------------------------------------------------- event hub (server -> window)
+PRIVATE_EVENTS = {"reply", "stream", "heard", "scan_done", "alert", "toast", "confirm", "internet_request"}
+
+
+class Hub:
+    """Fan-out of engine events to every open window over WebSockets."""
+
+    def __init__(self):
+        self.clients = set()
+        self.loop = None
+        self.ever_connected = False
+        self.last_client_seen = time.time()
+
+    def post(self, kind, data=None):
+        if self.loop is None or (S.locked and kind in PRIVATE_EVENTS):
+            return  # a locked window gets no content
+        msg = json.dumps({"type": kind, "data": data}, default=str)
+        for q in list(self.clients):
+            try:
+                self.loop.call_soon_threadsafe(q.put_nowait, msg)
+            except RuntimeError:
+                pass
+
+
+hub = Hub()
+
+
+# ---------------------------------------------------------------- app state
+class State:
+    locked = False
+    ollama_ok = False
+    models = []
+    boot = {"stage": "Initializing Neural Core...", "progress": 0.05, "done": False}
+    last_activity = time.time()
+    attempts = 5
+    lock_until = 0.0
+    scanning = False
+    pulling = False
+    last_alert = None
+    banners = {}
+
+
+S = State()
+
+
+def banner(kind, text, tone="bad", actions=()):
+    S.banners[kind] = {"kind": kind, "text": text, "tone": tone, "actions": list(actions)}
+    hub.post("banner", S.banners[kind])
+
+
+def clear_banner(kind):
+    if S.banners.pop(kind, None):
+        hub.post("banner_clear", kind)
+
+
+def toast(text):
+    hub.post("toast", text)
+
+
+# ---------------------------------------------------------------- window handling (Edge app window)
+user32 = ctypes.windll.user32 if os.name == "nt" else None
+WINDOW_TITLE = "C.H.A.O.S."
+
+
+def find_window():
+    if not user32:
+        return None
+    found = []
+    proto = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def cb(hwnd, _):
+        # Skip our own hidden windows (pygame, COM): asking them for a title blocks until
+        # their thread answers, which never happens and froze True Sight scans.
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n:
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            if buf.value.startswith(WINDOW_TITLE):
+                found.append(hwnd)
+        return True
+
+    user32.EnumWindows(proto(cb), 0)
+    return found[0] if found else None
+
+
+def hide_window():
+    hwnd = find_window()
+    if hwnd:
+        user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    return hwnd
+
+
+def show_window(hwnd=None):
+    hwnd = hwnd or find_window()
+    if hwnd:
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        user32.SetForegroundWindow(hwnd)
+
+
 # ---------------------------------------------------------------- engine bridge
 class EngineBridge:
-    """Runs commands and the microphone loop off the UI thread."""
+    """Runs commands and the microphone loop on background threads."""
 
     WAKE_PHRASES = ["chaos initiate", "chaos activate", "chaos wake up", "chaos awaken", "wake up chaos"]
 
-    def __init__(self, app):
-        self.app = app
+    def __init__(self):
         self.q = queue.Queue()
         self.listening = False
         self.locked = False
@@ -185,25 +372,36 @@ class EngineBridge:
     def _on_reply(self, text):
         started = E.command_started_at
         elapsed = time.time() - started if started else None
-        self.app.post("reply", (text, elapsed))
+        hub.post("reply", {"text": text, "elapsed": elapsed, "time": time.strftime("%H:%M")})
+        if "Ollama is not running" in text or "Ollama chal nahi raha" in text:
+            ollama_down()
+        if text.startswith("Heads up!"):
+            S.last_alert = {"time": time.strftime("%H:%M"), "text": text}
+            hub.post("alert", S.last_alert)
 
-    def submit(self, text, lang="en", typed=True):
+    def submit(self, text, lang="en", typed=True, mode="agent"):
         text = text.strip()
         if not text:
             return
         self.busy = True
-        self.q.put((text, lang, typed))
+        self.q.put((text, lang, typed, mode))
 
     def _work(self):
         while self.running:
-            text, lang, typed = self.q.get()
+            text, lang, typed, mode = self.q.get()
             self.busy = True
-            self.app.post("busy", True)
+            hub.post("busy", True)
             try:
                 query = text.lower()
+                E.raw_query = text
                 if typed:
                     E.command_started_at = time.time()
                 E.log_conversation("user", text, lang)
+                if mode == "chat":
+                    # Chat mode: straight to the local model, no OS commands
+                    E.current_language = lang
+                    E.ai_reply(text, lang, commands=False)
+                    continue
                 if not E.is_awake:
                     if any(p in query for p in self.WAKE_PHRASES) or "chaos" in query:
                         E.is_awake = True
@@ -214,16 +412,19 @@ class EngineBridge:
                 _, should_exit, interrupted, int_text = E.process_command(query, None, lang)
                 E.save_preferences()
                 if should_exit:
-                    self.app.post("exit", None)
+                    hub.post("exit", None)
+                    threading.Timer(1.5, shutdown).start()
                 if interrupted and int_text:
-                    self.q.put((int_text, "en", False))
+                    self.q.put((int_text, "en", False, "agent"))
             except Exception as e:
                 print(f"[Command error: {e}]")
-                self.app.post("reply", (f"Something went wrong running that command: {e}", None))
+                hub.post("reply", {"text": f"Something went wrong running that command: {e}", "elapsed": None,
+                                   "time": time.strftime("%H:%M")})
             finally:
                 E.command_started_at = None
                 self.busy = not self.q.empty()
-                self.app.post("busy", False)
+                hub.post("busy", False)
+                hub.post("refresh", None)
 
     def _voice(self):
         while self.running:
@@ -239,7 +440,7 @@ class EngineBridge:
                 print(f"[Microphone error: {e}]")
                 self.mic_ok = False
                 self.listening = False
-                self.app.post("nomic", str(e))
+                no_mic()
                 continue
             except Exception as e:
                 print(f"[Voice loop error: {e}]")
@@ -249,1530 +450,1280 @@ class EngineBridge:
                 continue
             if E.is_speaking or E.last_speak_time > started:
                 continue  # CHAOS heard its own voice
-            self.app.post("heard", (heard, lang))
+            S.last_activity = time.time()
+            hub.post("heard", {"text": heard, "lang": lang, "time": time.strftime("%H:%M")})
             self.submit(heard, lang, typed=False)
 
     def _set_state(self, state):
         if state != self.voice_state:
             self.voice_state = state
-            self.app.post("voice_state", state)
+            hub.post("voice_state", state)
 
 
-# ---------------------------------------------------------------- small widgets
-class Card(ctk.CTkFrame):
-    def __init__(self, master, title=None, **kw):
-        super().__init__(master, fg_color=WIN, border_width=1, border_color=LINE, corner_radius=10, **kw)
-        if title:
-            self.title = ctk.CTkLabel(self, text=title, font=F(14, "bold"), text_color=INK, anchor="w")
-            self.title.pack(fill="x", padx=16, pady=(12, 6))
+engine = None  # created in main() once the database is open
 
 
-def label(master, text, size=13, weight="normal", color=INK, **kw):
-    return ctk.CTkLabel(master, text=text, font=F(size, weight), text_color=color, anchor="w", justify="left", **kw)
+def set_listening(on):
+    if on and not engine.mic_ok:
+        engine.mic_ok = True  # try again; the voice loop reports if it still fails
+    engine.listening = on
+    E.type_input_mode = not on
+    E.save_preferences()
+    hub.post("listening", on)
 
 
-def button(master, text, command, primary=False, danger=False, width=None, **kw):
-    opts = dict(text=text, command=command, font=F(13, "bold" if primary else "normal"), corner_radius=8, height=32)
-    if primary:
-        opts.update(fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=WIN)
-    elif danger:
-        opts.update(fg_color="transparent", border_width=1, border_color=BAD, text_color=BAD, hover_color=BAD_SOFT)
+def no_mic():
+    engine.mic_ok = False
+    hub.post("listening", False)
+    banner("mic", "No microphone found. CHAOS can't hear you right now. Plug in a microphone, or type instead.",
+           "warn", [{"label": "Switch to type mode", "action": "type_mode"}])
+
+
+def ollama_down():
+    S.ollama_ok = False
+    exe = find_ollama_exe()
+    banner("ollama", "AI brain unavailable: Ollama is not running on this PC. Commands still work; questions and True Sight need it.",
+           "bad", [{"label": "Start Ollama", "action": "start_ollama"}] if exe else
+           [{"label": "Get Ollama", "action": "get_ollama"}, {"label": "Retry", "action": "start_ollama"}])
+    hub.post("ollama", {"ok": False, "models": []})
+
+
+def ollama_ok(models):
+    S.ollama_ok = True
+    S.models = models
+    clear_banner("ollama")
+    hub.post("ollama", {"ok": True, "models": models, "model": E.ollama_model})
+    if not models:
+        banner("model", "No AI model is installed yet. Download Llama 3.2 (2.0 GB) once to enable answers and True Sight.",
+               "warn", [{"label": "Open system check", "action": "open_benchmark"}])
+
+
+def lock():
+    if not E.setting_get("pin_hash"):
+        return False
+    chaos_commands.resolve(False)
+    S.locked = True
+    engine.locked = True
+    gestures.stop()
+    hub.post("locked", True)
+    return True
+
+
+# ---------------------------------------------------------------- engine -> window requests
+class InternetGate:
+    """'Allow once', 'Switch on' or 'Stay offline' before anything goes online (SRS-FR-26)."""
+    WAIT = 30
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.current = None
+
+    def ask(self, feature):
+        if not hub.clients or S.locked:
+            return "offline"
+        with self.lock:
+            req = self.current = {"id": secrets.token_hex(8), "answer": "offline", "done": threading.Event()}
+            hub.post("internet_request", {"id": req["id"], "feature": feature, "seconds": self.WAIT})
+            req["done"].wait(self.WAIT)
+            self.current = None
+        hub.post("internet_closed", req["id"])
+        return req["answer"]
+
+    def answer(self, rid, choice):
+        req = self.current
+        if not req or req["id"] != rid or choice not in ("once", "enable", "offline"):
+            return False
+        req["answer"] = choice
+        req["done"].set()
+        return True
+
+
+internet_gate = InternetGate()
+
+
+def on_engine_request(kind, data):
+    """The engine's ui() calls arrive here. The return value goes back to the engine."""
+    if kind == "open":
+        if not hub.clients:
+            return None
+        hub.post("open", data)
+        return True
+    if kind == "lock":
+        return "locked" if lock() else "no_pin"
+    if kind == "gestures":
+        return gestures.start() if data else gestures.stop()
+    if kind == "low_ram":
+        if data["on"]:
+            banner("low_ram", f"Only {data['free']} GB of memory is free. Answers come from the smaller {data['model']} model until there is more.", "info")
+        else:
+            clear_banner("low_ram")
+        return True
+    hub.post(kind, data)
+    return True
+
+
+# ---------------------------------------------------------------- hand gestures (SRS-FR-27, optional)
+class Gestures:
+    """Runs gesture_control.py as its own process, so the camera and MediaPipe use no memory while off."""
+
+    def __init__(self):
+        self.proc = None
+        self.status = "off"
+
+    def command(self):
+        config = os.path.join(E.APP_DIR, "chaos_gestures.json")
+        if getattr(sys, "frozen", False):
+            exe = os.path.join(os.path.dirname(sys.executable), "gestures", "gestures.exe")
+            return [exe, "--config", config] if os.path.isfile(exe) else None
+        python = os.path.join(E.RES_DIR, ".gesture-venv", "Scripts", "python.exe")
+        script = os.path.join(E.RES_DIR, "gesture_control.py")
+        installed = os.path.isdir(os.path.join(E.RES_DIR, ".gesture-venv", "Lib", "site-packages", "mediapipe"))
+        return [python, script, "--config", config] if installed and os.path.isfile(python) else None
+
+    @property
+    def available(self):
+        return self.command() is not None
+
+    def start(self):
+        if self.proc and self.proc.poll() is None:
+            return "Gestures are already on."
+        command = self.command()
+        if not command:
+            return "Gestures aren't installed on this PC. See the README for the optional setup."
+        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self._set("starting")
+        threading.Thread(target=self._watch, args=(self.proc,), daemon=True).start()
+        return "Starting the camera for gestures. The picture stays on this PC and is never saved."
+
+    def _watch(self, proc):
+        for line in proc.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if proc is not self.proc:
+                return
+            if event.get("event") == "ready":
+                self._set("on")
+                print("[Gestures] Camera on")
+            elif event.get("event") == "error":
+                print(f"[Gestures] {event.get('text')}")
+                toast(event.get("text", "Gestures stopped"))
+            elif event.get("event") == "gesture":
+                hub.post("gesture", event.get("name"))
+        if proc is self.proc:
+            self.proc = None
+            self._set("off")
+
+    def stop(self):
+        proc, self.proc = self.proc, None
+        if not proc:
+            return "Gestures are off."
+        try:
+            proc.stdin.close()  # the process ends when its input closes
+            proc.wait(3)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+        self._set("off")
+        print("[Gestures] Camera off")
+        return "Gestures are off and the camera is released."
+
+    def _set(self, status):
+        self.status = status
+        hub.post("toggle", {"name": "gestures", "on": status != "off"})
+
+
+gestures = Gestures()
+
+
+# ---------------------------------------------------------------- boot sequence (Screen 1)
+def boot_step(stage, progress):
+    S.boot = {"stage": stage, "progress": progress, "done": progress >= 1}
+    hub.post("boot", S.boot)
+    print(f"[Boot] {stage}")
+
+
+def boot():
+    boot_step("Initializing Neural Core...", 0.1)
+    boot_step("Connecting to Ollama on localhost:11434...", 0.25)
+    models = ollama_models()
+    if models is None and find_ollama_exe():
+        boot_step("Starting the Ollama runtime...", 0.3)
+        start_ollama()
+        models = ollama_models()
+    if models is None:
+        ollama_down()
     else:
-        opts.update(fg_color="transparent", border_width=1, border_color=LINE, text_color=INK, hover_color=PANEL)
-    if width:
-        opts["width"] = width
-    opts.update(kw)
-    return ctk.CTkButton(master, **opts)
-
-
-def link(master, text, command):
-    return ctk.CTkButton(master, text=text, command=command, fg_color="transparent", hover_color=PANEL,
-                         text_color=ACCENT, font=F(12), height=24, width=10, anchor="w")
-
-
-def switch(master, text, command, on=False):
-    s = ctk.CTkSwitch(master, text=text, command=command, font=F(12), text_color=MUTE,
-                      progress_color=ACCENT, onvalue=True, offvalue=False)
-    s.select() if on else s.deselect()
-    return s
-
-
-class Screen(ctk.CTkFrame):
-    title = ""
-    trace = ""
-
-    def __init__(self, app):
-        super().__init__(app.content, fg_color="transparent")
-        self.app = app
-        self.e = app.engine
-
-    def on_show(self):
-        pass
-
-    def refresh(self):
-        pass
-
-
-# ---------------------------------------------------------------- S1 Unlock
-class UnlockScreen(ctk.CTkFrame):
-    def __init__(self, app):
-        super().__init__(app.body_host, fg_color="transparent")
-        self.app = app
-        self.attempts = 5
-        self.lock_until = 0
-        card = Card(self)
-        card.place(relx=0.5, rely=0.45, anchor="center")
-        inner = ctk.CTkFrame(card, fg_color="transparent")
-        inner.pack(padx=34, pady=28)
-        label(inner, "CHAOS is locked", 18, "bold").pack()
-        label(inner, "Enter your PIN (4 to 6 digits)", 12, color=MUTE).pack(pady=(2, 12))
-        self.entry = ctk.CTkEntry(inner, show="•", width=220, height=40, font=F(20), justify="center",
-                                  border_color=LINE)
-        self.entry.pack()
-        self.entry.bind("<Return>", lambda e: self.submit())
-        self.err = label(inner, "", 12, color=BAD)
-        self.err.pack(pady=(8, 4))
-        button(inner, "Unlock", self.submit, primary=True, width=220).pack()
-        label(inner, "Voice input is off while locked", 11, color=MUTE).pack(pady=(12, 0))
-        self.relock = label(inner, "", 11, color=MUTE)
-        self.relock.pack()
-
-    def on_show(self):
-        self.entry.delete(0, "end")
-        mins = E.setting_get("auto_lock_minutes", 15)
-        self.relock.configure(text=f"Locks again after {mins} min idle" if mins else "Auto-lock is off")
-        self.after(50, self.entry.focus_set)
-
-    def submit(self):
-        wait = self.lock_until - time.time()
-        if wait > 0:
-            self.err.configure(text=f"Too many attempts. Try again in {int(wait) + 1} s.")
-            return
-        pin = self.entry.get().strip()
-        self.entry.delete(0, "end")
-        if pin_matches(pin):
-            self.attempts = 5
-            self.err.configure(text="")
-            self.app.unlock()
-            return
-        self.attempts -= 1
-        E.record_metric("pin_failed", 1)
-        if self.attempts <= 0:
-            self.attempts = 5
-            self.lock_until = time.time() + 60
-            self.err.configure(text="Too many attempts. Input locked for 60 s.")
+        ollama_ok(models)
+        if not has_model(models, E.ollama_model):
+            E.resolve_ollama_model()
+        if models:
+            boot_step(f"Warming up {E.ollama_model}...", 0.45)
+            threading.Thread(target=E.warmup_ollama, daemon=True).start()
+    boot_step("Loading Faster-Whisper base (EN/UR)...", 0.6)
+    try:
+        E.get_whisper_model()
+    except Exception as e:
+        print(f"[Warning] {e}")
+    boot_step("Checking Windows SAPI5 voices...", 0.75)
+    sapi_voice_names()
+    boot_step("Calibrating microphone...", 0.85)
+    try:
+        import speech_recognition as sr
+        if sr.Microphone.list_microphone_names():
+            E.calibrate_microphone()
         else:
-            self.err.configure(text=f"Wrong PIN. {self.attempts} attempt{'s' if self.attempts > 1 else ''} left.")
+            no_mic()
+    except Exception as e:
+        print(f"[Microphone] {e}")
+        no_mic()
+    E.start_reminder_loop()
+    E.report_memory_usage()
+    boot_step("Neural Core online", 1.0)
 
 
-# ---------------------------------------------------------------- S2 Dashboard
-class DashboardScreen(Screen):
-    title, trace = "Dashboard", "S2 · US-01, US-02, US-08, US-12"
-
-    def __init__(self, app):
-        super().__init__(app)
-        self.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="q")
-        hero = Card(self)
-        hero.grid(row=0, column=0, columnspan=4, sticky="ew")
-        hero.grid_columnconfigure(1, weight=1)
-        self.orb = tk.Canvas(hero, width=96, height=96, highlightthickness=0, bd=0)
-        self.orb.grid(row=0, column=0, rowspan=4, padx=(18, 16), pady=16)
-        self.state_lbl = label(hero, "Starting...", 18, "bold")
-        self.state_lbl.grid(row=0, column=1, sticky="w", pady=(18, 0))
-        self.hint = label(hero, "Press the mic button or Win+Shift+C to start listening", 12, color=MUTE)
-        self.hint.grid(row=1, column=1, sticky="w")
-        self.last_you = label(hero, "You: (nothing yet)", 13)
-        self.last_you.grid(row=2, column=1, sticky="w", pady=(8, 0))
-        self.last_chaos = label(hero, "CHAOS: (nothing yet)", 13, wraplength=560)
-        self.last_chaos.grid(row=3, column=1, sticky="w", pady=(0, 16))
-        chips = ctk.CTkFrame(hero, fg_color="transparent")
-        chips.grid(row=0, column=2, rowspan=4, padx=16, sticky="ne", pady=16)
-        self.mode_chip = app.chip(chips, "Type mode")
-        self.mode_chip.pack(anchor="e", pady=(0, 6))
-        self.persona_chip = app.chip(chips, "Persona")
-        self.persona_chip.pack(anchor="e")
-
-        tiles = [("Read my screen", "True Sight", lambda: (app.show("truesight"), app.screens["truesight"].scan())),
-                 ("Start focus", "25 min Pomodoro", lambda: (app.show("productivity"), app.screens["productivity"].start_pomo())),
-                 ("Take a note", "saved locally", lambda: (app.show("productivity"), app.screens["productivity"].note_in.focus_set())),
-                 ("Ask AI", "on this PC, offline", lambda: (app.show("conversation"), app.screens["conversation"].entry.focus_set()))]
-        for i, (title, sub, cmd) in enumerate(tiles):
-            b = ctk.CTkButton(self, text=f"{title}\n{sub}", command=cmd, height=64, corner_radius=10,
-                              fg_color=WIN, hover_color=ACCENT_SOFT, border_width=1, border_color=LINE,
-                              text_color=INK, font=F(13, "bold"))
-            b.grid(row=1, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0 if i == 3 else 6), pady=12)
-
-        self.tasks = Card(self, "Today's tasks")
-        self.tasks.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=(0, 6))
-        self.task_box = ctk.CTkFrame(self.tasks, fg_color="transparent")
-        self.task_box.pack(fill="both", expand=True, padx=16, pady=(0, 14))
-        focus = Card(self, "Focus and reminders")
-        focus.grid(row=2, column=2, columnspan=2, sticky="nsew", padx=(6, 0))
-        label(focus, "Pomodoro", 11, color=MUTE).pack(fill="x", padx=16)
-        self.pomo = label(focus, "Not running", 13)
-        self.pomo.pack(fill="x", padx=16, pady=(0, 10))
-        label(focus, "Next reminder", 11, color=MUTE).pack(fill="x", padx=16)
-        self.rem = label(focus, "None set", 13)
-        self.rem.pack(fill="x", padx=16, pady=(0, 14))
-        self.pulse = 0
-
-    def refresh(self):
-        for w in self.task_box.winfo_children():
-            w.destroy()
-        todos = E.load_todos()
-        open_n = sum(1 for t in todos if not t.get("done"))
-        self.tasks.title.configure(text=f"Today's tasks  ·  {open_n} open")
-        if not todos:
-            label(self.task_box, 'No tasks yet. Say "add task ..."', 12, color=MUTE).pack(anchor="w")
-        for i, t in enumerate(todos[:6]):
-            self.app.todo_checkbox(self.task_box, i, t).pack(anchor="w", pady=2)
-        upcoming = self.app.upcoming_reminders()
-        self.rem.configure(text=f"{upcoming[0]['message']}, at {upcoming[0]['time'][11:16]}" if upcoming else "None set")
-        self.mode_chip.configure(text="Voice mode" if self.e.listening else "Type mode")
-        persona = E.setting_get("persona_key") or "butler"
-        self.persona_chip.configure(text=f"Persona: {persona}")
-
-    def tick(self):
-        self.pomo.configure(text=self.app.pomo_text())
-        state = self.e.voice_state if self.e.listening else ("busy" if self.e.busy else "idle")
-        words = {"listening": "Listening...", "busy": "Working on it...", "speaking": "Speaking...",
-                 "idle": "Type mode" if not self.e.listening else "Ready"}
-        if self.app.locked:
-            words["idle"] = "Locked"
-        self.state_lbl.configure(text=words.get(state, "Ready") if self.e.mic_ok or not self.e.listening else "No microphone")
-        self.draw_orb(state)
-
-    def draw_orb(self, state):
-        c = self.orb
-        c.configure(bg=col(WIN))
-        c.delete("all")
-        live = state in ("listening", "speaking")
-        ring = col(ACCENT) if live or state == "busy" else col(LINE)
-        fill = col(ACCENT_SOFT) if live or state == "busy" else col(PANEL)
-        c.create_oval(4, 4, 92, 92, outline=ring, width=2, fill=fill)
-        self.pulse = (self.pulse + 1) % 20
-        r = 14 + (6 * abs(10 - self.pulse) / 10 if live else 0)
-        dot = col(ACCENT) if live or state == "busy" else col(MUTE)
-        c.create_oval(48 - r, 48 - r, 48 + r, 48 + r, outline="", fill=dot)
+# ---------------------------------------------------------------- background loops
+def stats_loop():
+    import psutil
+    psutil.cpu_percent(interval=None)
+    while engine.running:
+        try:
+            mins = E.setting_get("auto_lock_minutes", 15)
+            if (not S.locked and mins and E.setting_get("pin_hash")
+                    and time.time() - S.last_activity > mins * 60):
+                lock()
+            pomo = pomo_state()
+            hub.post("stats", {
+                "cpu": round(psutil.cpu_percent(interval=None)),
+                "ram": round(psutil.virtual_memory().percent),
+                "battery": battery(),
+                "chaos_mb": round(E.get_chaos_memory_mb()),
+                "listening": engine.listening, "voice_state": engine.voice_state, "busy": engine.busy,
+                "mic_ok": engine.mic_ok, "ollama_ok": S.ollama_ok, "pomodoro": pomo,
+            })
+        except Exception as e:
+            print(f"[Stats] {e}")
+        # The window was closed: no client for a while after one had connected
+        if hub.ever_connected and not hub.clients and time.time() - hub.last_client_seen > 15:
+            print("[CHAOS] Window closed; shutting down")
+            shutdown()
+        time.sleep(2)
 
 
-# ---------------------------------------------------------------- S3 Conversation
-class ConversationScreen(Screen):
-    title, trace = "Conversation", "S3 · US-01, US-03, US-04, US-05"
+def pomo_state():
+    if not E.pomodoro_active:
+        return {"active": False, "paused": False, "left": 0, "frac": 0, "phase": "Not running", "text": "Not running"}
+    left, phase = E.pomodoro_remaining(), E.pomodoro_phase
+    total = (E.pomodoro_work_minutes if phase == "Focus" else E.pomodoro_break_minutes) * 60
+    return {"active": True, "paused": E.pomodoro_paused, "left": round(left), "frac": left / total, "phase": phase,
+            "text": f"{fmt_mmss(left)} left · {'paused' if E.pomodoro_paused else phase.lower()}"}
 
-    def __init__(self, app):
-        super().__init__(app)
-        head = ctk.CTkFrame(self, fg_color="transparent")
-        head.pack(fill="x")
-        label(head, "Conversation", 20, "bold").pack(side="left")
-        self.restored = label(head, "", 12, color=MUTE)
-        self.restored.pack(side="left", padx=12, pady=(6, 0))
-        self.log = ctk.CTkScrollableFrame(self, fg_color=WIN, border_width=1, border_color=LINE, corner_radius=10)
-        self.log.pack(fill="both", expand=True, pady=10)
-        self.log.grid_columnconfigure(0, weight=1)
-        self.row = 0
-        sugg = ctk.CTkFrame(self, fg_color="transparent")
-        sugg.pack(fill="x")
-        for s in ["what time is it", "system health", "my tasks", "read my notes", "open notepad"]:
-            ctk.CTkButton(sugg, text=s, command=lambda s=s: self.send(s), height=26, corner_radius=13,
-                          fg_color=PANEL, hover_color=ACCENT_SOFT, text_color=INK, border_width=1,
-                          border_color=LINE, font=F(12), width=10).pack(side="left", padx=(0, 6))
-        bar = ctk.CTkFrame(self, fg_color="transparent")
-        bar.pack(fill="x", pady=(8, 0))
-        self.entry = ctk.CTkEntry(bar, placeholder_text="Type a command, or just speak...", height=38,
-                                  font=F(13), border_color=LINE)
-        self.entry.pack(side="left", fill="x", expand=True)
-        self.entry.bind("<Return>", lambda e: self.send())
-        button(bar, "Send", self.send, primary=True, width=80, height=38).pack(side="left", padx=(8, 0))
-        self.load_history()
 
-    def load_history(self):
-        hist = E.load_history(limit=12)
-        if hist:
-            for m in hist:
-                self.bubble(m["content"], m["role"] == "user", old=True)
-            self.divider(f"Earlier messages, restored from {hist[-1]['timestamp'][:10]}")
-        ctx = len(E.conversation_context) // 2
-        self.restored.configure(text=f"{ctx} AI exchange{'s' if ctx != 1 else ''} restored from last session" if ctx else "")
+def register_hotkey():
+    try:
+        import keyboard
+        keyboard.add_hotkey("win+shift+c", on_hotkey)
+        print("[Global hotkey registered: Win+Shift+C]")
+    except Exception as e:
+        print(f"[Hotkey not available: {e}]")
 
-    def divider(self, text):
-        f = ctk.CTkFrame(self.log, fg_color="transparent")
-        f.grid(row=self.row, column=0, sticky="ew", pady=8)
-        self.row += 1
-        label(f, f"——  {text}  ——", 11, color=MUTE).pack()
 
-    def bubble(self, text, me, old=False, meta=None):
-        outer = ctk.CTkFrame(self.log, fg_color="transparent")
-        outer.grid(row=self.row, column=0, sticky="e" if me else "w", padx=8, pady=3)
-        self.row += 1
-        b = ctk.CTkFrame(outer, corner_radius=12, border_width=1,
-                         fg_color=ACCENT_SOFT if me else PANEL, border_color=ACCENT if me and not old else LINE)
-        b.pack(anchor="e" if me else "w")
-        label(b, text, 13, color=MUTE if old else INK, wraplength=520).pack(padx=12, pady=(7, 0 if meta else 7), anchor="w")
-        if meta:
-            label(b, meta, 11, color=MUTE).pack(padx=12, pady=(0, 7), anchor="w")
-        children = self.log.winfo_children()
-        if len(children) > 220:
-            children[0].destroy()
-        self.after(30, lambda: self.log._parent_canvas.yview_moveto(1.0))
+def on_hotkey():
+    show_window()
+    if not S.locked:
+        set_listening(not engine.listening)
 
-    def send(self, text=None):
-        text = (text if text is not None else self.entry.get()).strip()
+
+# ---------------------------------------------------------------- FastAPI app
+@asynccontextmanager
+async def lifespan(_app):
+    hub.loop = asyncio.get_running_loop()  # engine threads post events through this loop
+    yield
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+PORT = PREFERRED_PORT
+UNLOCKED_PATHS = {"/api/state", "/api/unlock", "/api/activity"}
+
+
+def allowed_hosts():
+    return {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+
+
+def allowed_origins():
+    return {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    if request.headers.get("host", "") not in allowed_hosts():
+        return JSONResponse({"error": "Forbidden host"}, status_code=403)
+    path = request.url.path
+    if path.startswith("/api/"):
+        if not secrets.compare_digest(request.headers.get("x-chaos-token", ""), TOKEN):
+            return JSONResponse({"error": "Missing or wrong session token"}, status_code=403)
+        if request.method != "GET":
+            origin = request.headers.get("origin")
+            site = request.headers.get("sec-fetch-site")
+            if (origin and origin not in allowed_origins()) or (site and site not in ("same-origin", "none")):
+                return JSONResponse({"error": "Cross-site request refused"}, status_code=403)
+        if S.locked and path not in UNLOCKED_PATHS:
+            return JSONResponse({"error": "locked"}, status_code=423)
+        if request.method != "GET" and path != "/api/activity":
+            S.last_activity = time.time()
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; "
+        f"connect-src 'self' ws://127.0.0.1:{PORT} ws://localhost:{PORT}; frame-ancestors 'none'; base-uri 'none'")
+    return response
+
+
+# ---------- static files
+STATIC_TYPES = {".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".png": "image/png",
+                ".svg": "image/svg+xml", ".ico": "image/x-icon", ".jpg": "image/jpeg"}
+
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(WEB_DIR, "index.html"), media_type="text/html")
+
+
+@app.get("/static/{path:path}")
+def static(path: str):
+    full = os.path.realpath(os.path.join(WEB_DIR, path))
+    if not full.startswith(os.path.realpath(WEB_DIR) + os.sep) or not os.path.isfile(full):
+        return Response(status_code=404)
+    return FileResponse(full, media_type=STATIC_TYPES.get(os.path.splitext(full)[1].lower(), "application/octet-stream"))
+
+
+@app.get("/favicon.ico")
+def favicon():
+    return FileResponse(os.path.join(E.RES_DIR, "chaos_new.ico"), media_type="image/x-icon")
+
+
+@app.get("/healthz")
+def healthz():
+    return {"app": "chaos"}
+
+
+# ---------- websocket
+@app.websocket("/ws")
+async def ws(socket_: WebSocket):
+    origin = socket_.headers.get("origin")
+    if socket_.query_params.get("t") != TOKEN or (origin and origin not in allowed_origins()) \
+            or socket_.headers.get("host", "") not in allowed_hosts():
+        await socket_.close(code=4401)
+        return
+    await socket_.accept()
+    q = asyncio.Queue()
+    hub.clients.add(q)
+    hub.ever_connected = True
+    try:
+        while True:
+            msg = await q.get()
+            await socket_.send_text(msg)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        hub.clients.discard(q)
+        hub.last_client_seen = time.time()
+
+
+# ---------- state
+def db_size_kb():
+    try:
+        return round(os.path.getsize(E.DB_PATH) / 1024)
+    except OSError:
+        return 0
+
+
+def workspace_dir():
+    path = os.path.join(E.APP_DIR, "workspace")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+@app.get("/api/state")
+def api_state():
+    base = {"locked": S.locked, "has_pin": bool(E.setting_get("pin_hash")), "boot": S.boot,
+            "lock_wait": max(0, round(S.lock_until - time.time())), "user": display_name()}
+    if S.locked:
+        return base
+    persona = E.setting_get("persona_key") or "butler"
+    return {**base,
+            "listening": engine.listening, "mic_ok": engine.mic_ok, "voice_state": engine.voice_state,
+            "voice_mode": E.voice_mode, "ollama_enabled": E.ollama_enabled, "urdu_mode": E.urdu_mode,
+            "watcher": bool(E.screen_watcher_enabled), "wake_word": bool(getattr(E, "wake_word_active", False)),
+            "persona": persona, "personas": PERSONAS, "persona_voice": persona_voice(persona),
+            "model": E.ollama_model, "models": S.models, "ollama_ok": S.ollama_ok,
+            "whisper": f"{E.WHISPER_MODEL_SIZE} (EN/UR Offline)", "offline": E.OFFLINE_MODE, "internet": not E.OFFLINE_MODE, "neural_voices": E.neural_voices,
+            "gestures": gestures.status != "off", "gestures_available": gestures.available, "session_id": E.vault().session_id,
+            "autolock": E.setting_get("auto_lock_minutes", 15),
+            "modules": E.setting_get("ui_modules") or {m: True for m in MODULES},
+            "appearance": E.setting_get("ui_appearance") or {"accent": "violet", "text": "default", "motion": True},
+            "redlines": E.setting_get("privacy_redlines") or DEFAULT_REDLINES,
+            "workspace": workspace_dir(), "data_dir": E.APP_DIR, "db_path": E.DB_PATH, "db_kb": db_size_kb(),
+            "setup_seen": bool(E.setting_get("setup_seen")), "banners": list(S.banners.values()),
+            "last_alert": S.last_alert, "pomodoro": pomo_state(),
+            "context_turns": len(E.conversation_context) // 2}
+
+
+@app.post("/api/activity")
+def api_activity():
+    S.last_activity = time.time()
+    return {"ok": True}
+
+
+# ---------- lock / PIN (Screen 2, UC-13)
+@app.post("/api/unlock")
+async def api_unlock(request: Request):
+    body = await request.json()
+    wait = S.lock_until - time.time()
+    if wait > 0:
+        return {"ok": False, "error": f"Too many attempts. Try again in {int(wait) + 1} s.", "wait": int(wait) + 1}
+    pin = str(body.get("pin", "")).strip()
+    if pin_matches(pin):
+        S.attempts = 5
+        S.locked = False
+        engine.locked = False
+        S.last_activity = time.time()
+        hub.post("locked", False)
+        return {"ok": True}
+    S.attempts -= 1
+    E.record_metric("pin_failed", 1)
+    print("[Security] Wrong PIN entered")
+    if S.attempts <= 0:
+        S.attempts = 5
+        S.lock_until = time.time() + 60
+        print("[Security] PIN input locked for 60 s after 5 failed attempts")
+        return {"ok": False, "error": "Too many attempts. Input locked for 60 seconds.", "wait": 60}
+    return {"ok": False, "error": f"Incorrect PIN. {S.attempts} attempt(s) remaining."}
+
+
+@app.post("/api/lock")
+def api_lock():
+    return {"ok": lock()}
+
+
+@app.post("/api/pin")
+async def api_pin(request: Request):
+    body = await request.json()
+    has_pin = bool(E.setting_get("pin_hash"))
+    if has_pin and not pin_matches(str(body.get("current", ""))):
+        return {"ok": False, "error": "The current PIN is wrong."}
+    if body.get("remove"):
+        E.vault().delete_setting("pin_hash")
+        print("[Security] PIN removed")
+        return {"ok": True}
+    new = str(body.get("new", ""))
+    if not (new.isdigit() and 4 <= len(new) <= 6):
+        return {"ok": False, "error": "Use 4 to 6 digits."}
+    if new != str(body.get("again", "")):
+        return {"ok": False, "error": "The two PINs don't match."}
+    E.setting_set("pin_hash", pin_record(new))
+    print("[Security] PIN saved (PBKDF2-HMAC-SHA256, 600,000 iterations)")
+    return {"ok": True}
+
+
+# ---------- chat (Screens 3 and 4)
+UI_COMMANDS = {"settings": ["menu", "settings", "open menu", "show menu", "settings menu"]}
+
+
+@app.post("/api/send")
+async def api_send(request: Request):
+    body = await request.json()
+    text = str(body.get("text", "")).strip()
+    if not text:
+        return {"ok": False}
+    q = text.lower()
+    if q in UI_COMMANDS["settings"]:
+        hub.post("open", "settings")
+        return {"ok": True, "handled": "ui"}
+    if any(x in q for x in ["type mode", "typing mode", "keyboard mode", "text input"]):
+        set_listening(False)
+        return {"ok": True, "handled": "ui"}
+    if any(x in q for x in ["voice mode", "speaking mode", "speech mode", "talk mode"]):
+        set_listening(True)
+        return {"ok": True, "handled": "ui"}
+    engine.submit(text, mode="chat" if body.get("mode") == "chat" else "agent")
+    return {"ok": True}
+
+
+@app.get("/api/history")
+def api_history(session: int = 0, limit: int = 60):
+    return E.vault().messages(session or None, None if session else min(max(limit, 1), 500))
+
+
+@app.get("/api/sessions")
+def api_sessions():
+    return E.vault().sessions()
+
+
+@app.post("/api/sessions/open")
+async def api_session_open(request: Request):
+    """Continue a stored conversation, or start a new one with id null."""
+    body = await request.json()
+    sid = body.get("id")
+    ok = E.use_session_context(int(sid) if sid else None)
+    return {"ok": ok, "messages": E.vault().messages(int(sid)) if ok and sid else []}
+
+
+@app.post("/api/history/clear")
+def api_history_clear():
+    E.clear_conversations()
+    return {"ok": True}
+
+
+@app.post("/api/history/export")
+async def api_history_export(request: Request):
+    body = await request.json()
+    fmt = "json" if body.get("format") == "json" else "md"
+    passphrase = body.get("passphrase") or None
+    if passphrase is not None and len(str(passphrase)) < 8:
+        return {"ok": False, "error": "Use a passphrase of at least 8 characters."}
+    ok, result = await asyncio.to_thread(E.export_conversation, E.workspace(), fmt, passphrase and str(passphrase))
+    return {"ok": ok, "file": result if ok else None, "error": None if ok else result}
+
+
+@app.post("/api/history/decrypt")
+async def api_history_decrypt(request: Request):
+    """Show an encrypted export from the workspace. Nothing is written to disk."""
+    body = await request.json()
+    path, why = chaos_commands.workspace_file(str(body.get("name", "")))
+    if why or not path.endswith(".chaos") or not os.path.isfile(path):
+        return {"ok": False, "error": why or "Choose an encrypted export."}
+
+    def work():
+        with open(path, "rb") as f:
+            return chaos_tools.decrypt_text(f.read(), str(body.get("passphrase", "")))
+    try:
+        return {"ok": True, "text": await asyncio.to_thread(work)}
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ---------- safety gates (UC-04, SRS-FR-26)
+@app.post("/api/confirm_task")
+async def api_confirm_task(request: Request):
+    body = await request.json()
+    pid, yes = body.get("id"), bool(body.get("yes"))
+    if not pid:
+        return {"ok": False}
+
+    def work():
+        reply = chaos_commands.resolve(yes, pid)
+        if reply:
+            E.speak(reply, allow_interrupt=False)
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True}
+
+
+@app.post("/api/internet_permission")
+async def api_internet_permission(request: Request):
+    body = await request.json()
+    return {"ok": internet_gate.answer(body.get("id"), body.get("choice"))}
+
+
+# ---------- file analysis (UC-07): the file is read in memory and not kept
+@app.post("/api/analyze_file")
+async def api_analyze_file(request: Request, name: str = "file.txt", question: str = ""):
+    name = os.path.basename(name.replace("\\", "/"))[:120]
+    if E.is_redlined(name):
+        return {"ok": False, "error": f"{name} is covered by a privacy red-line, so I didn't read it."}
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > chaos_tools.MAX_FILE_BYTES:
+            return {"ok": False, "error": "That file is over 10 MB."}
+
+    def work():
+        start = time.time()
+        try:
+            text = chaos_tools.file_text(name, bytes(data), E.ocr_bytes)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:
+            return {"ok": False, "error": f"I couldn't read that file: {type(e).__name__}"}
         if not text:
-            return
-        self.entry.delete(0, "end")
-        self.app.user_said(text)
-        if self.app.handle_ui_command(text):
-            return
-        self.e.submit(text)
+            return {"ok": False, "error": "I found no readable text in that file."}
+        task = question.strip()[:500] or "Summarise what this is. If it shows an error, explain the cause and the fix."
+        try:
+            answer = E.ask_about_screen_text(text, f"{task} Answer in at most 5 short sentences.", 220, source=f"TEXT OF THE FILE {name}",
+                                             system="You explain files for the user. Base your answer only on the text you are given.")
+        except E.requests.exceptions.ConnectionError:
+            ollama_down()
+            return {"ok": False, "error": "Ollama is not running. Please start Ollama first."}
+        except Exception as e:
+            return {"ok": False, "error": f"The AI couldn't analyse it: {type(e).__name__}"}
+        E.log_conversation("user", f"[File: {name}] {question}".strip(), "en")
+        E.log_conversation("assistant", answer, "en", time.time() - start)
+        E.remember_exchange(f"I gave you the file {name}. {question}", answer)
+        cut_off = len(text) > E.TRUE_SIGHT_MAX_CHARS
+        return {"ok": True, "answer": answer, "name": name, "seconds": round(time.time() - start, 1), "cut": cut_off}
+    return await asyncio.to_thread(work)
 
 
-# ---------------------------------------------------------------- S4 True Sight
-class TrueSightScreen(Screen):
-    title, trace = "True Sight", "S4 · US-06, US-07, UC-04, UC-05"
+# ---------- toggles and preferences
+@app.post("/api/listening")
+async def api_listening(request: Request):
+    body = await request.json()
+    set_listening(bool(body.get("on")))
+    return {"ok": True, "listening": engine.listening}
 
-    def __init__(self, app):
-        super().__init__(app)
-        self.grid_columnconfigure(0, weight=3)
-        self.grid_columnconfigure(1, weight=2)
-        head = ctk.CTkFrame(self, fg_color="transparent")
-        head.grid(row=0, column=0, columnspan=2, sticky="ew")
-        label(head, "True Sight", 20, "bold").pack(side="left")
-        label(head, "Reads the text on your screen with Windows OCR. Nothing leaves this PC.", 12,
-              color=MUTE).pack(side="left", padx=12, pady=(6, 0))
-        left = ctk.CTkFrame(self, fg_color="transparent")
-        left.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=10)
-        self.ask = ctk.CTkEntry(left, placeholder_text="Ask about the screen (optional), e.g. what does this error mean",
-                                height=36, font=F(13), border_color=LINE)
-        self.ask.pack(fill="x")
-        row = ctk.CTkFrame(left, fg_color="transparent")
-        row.pack(fill="x", pady=10)
-        self.scan_btn = button(row, "Scan screen", self.scan, primary=True, width=140)
-        self.scan_btn.pack(side="left")
-        label(row, 'or say "read my screen"', 12, color=MUTE).pack(side="left", padx=10)
-        self.progress = ctk.CTkProgressBar(left, height=6, progress_color=ACCENT)
-        self.progress.set(0)
-        self.progress.pack(fill="x")
-        ans = Card(left, "Answer")
-        ans.pack(fill="x", pady=10)
-        self.answer = label(ans, "Press Scan screen to read what is on your screen. CHAOS hides this window "
-                                 "for a moment so it reads the app behind it.", 13, wraplength=520)
-        self.answer.pack(fill="x", padx=16)
-        self.timing = label(ans, "", 11, color=MUTE)
-        self.timing.pack(fill="x", padx=16, pady=(4, 14))
-        ocr = Card(left)
-        ocr.pack(fill="both", expand=True)
-        top = ctk.CTkFrame(ocr, fg_color="transparent")
-        top.pack(fill="x", padx=16, pady=(10, 4))
-        label(top, "Recognised text (OCR)", 14, "bold").pack(side="left")
-        self.toggle_btn = link(top, "Show", self.toggle_ocr)
-        self.toggle_btn.pack(side="right")
-        self.ocr_text = ctk.CTkTextbox(ocr, height=120, font=ctk.CTkFont(family="Consolas", size=12),
-                                       fg_color=PANEL, text_color=MUTE)
-        self.ocr_text.insert("end", "Nothing read yet.")
-        self.ocr_text.configure(state="disabled")
 
-        right = ctk.CTkFrame(self, fg_color="transparent")
-        right.grid(row=1, column=1, sticky="nsew", pady=10)
-        w = Card(right, "Proactive watcher")
-        w.pack(fill="x")
-        self.watch = switch(w, "Off", self.toggle_watch, on=bool(E.screen_watcher_enabled))
-        self.watch.pack(anchor="w", padx=16)
-        label(w, "Checks every 10 s when the screen changes. Spoken alerts at most every 30 s.", 12,
-              color=MUTE, wraplength=300).pack(fill="x", padx=16, pady=(6, 14))
-        p = Card(right, "Privacy")
-        p.pack(fill="x", pady=10)
-        label(p, "The screenshot is deleted straight after reading. OCR and the AI run on this PC only.",
-              12, color=MUTE, wraplength=300).pack(fill="x", padx=16, pady=(0, 14))
-        a = Card(right, "Last alert")
-        a.pack(fill="x")
-        self.alert = label(a, "None this session", 12, color=MUTE, wraplength=300)
-        self.alert.pack(fill="x", padx=16, pady=(0, 14))
-        self.ocr_shown = False
+@app.post("/api/toggle")
+async def api_toggle(request: Request):
+    body = await request.json()
+    name, on = body.get("name"), bool(body.get("on"))
+    if name == "voice_mode":
+        E.voice_mode = on
+    elif name == "ollama_enabled":
+        E.ollama_enabled = on
+    elif name == "urdu_mode":
+        E.urdu_mode = on
+    elif name == "watcher":
+        print(f"[True Sight] {E.start_screen_watcher() if on else E.stop_screen_watcher()}")
+        on = bool(E.screen_watcher_enabled)
+    elif name == "gestures":
+        toast(gestures.start() if on else gestures.stop())
+        on = gestures.status != "off"
+    elif name == "internet":
+        E.set_internet(on)
+    elif name == "neural_voices":
+        E.neural_voices = on
+        E.setting_set("neural_voices", on)
+    elif name == "wake_word":
+        print(E.start_wake_word_detection() if on else E.stop_wake_word_detection())
+        on = bool(getattr(E, "wake_word_active", on))
+    else:
+        return JSONResponse({"error": "unknown toggle"}, status_code=400)
+    E.save_preferences()
+    hub.post("toggle", {"name": name, "on": on})
+    return {"ok": True, "on": on}
 
-    def toggle_ocr(self):
-        self.ocr_shown = not self.ocr_shown
-        if self.ocr_shown:
-            self.ocr_text.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+
+@app.post("/api/persona")
+async def api_persona(request: Request):
+    body = await request.json()
+    key = str(body.get("key", "")).lower()
+    if key not in E.VOICE_MAP:
+        return {"ok": False, "error": "Unknown persona"}
+    E.current_voice = E.VOICE_MAP[key]
+    E.setting_set("persona_key", key)
+    E.save_preferences()
+    hub.post("persona", {"key": key, "voice": persona_voice(key)})
+    if body.get("sample", True):
+        threading.Thread(target=lambda: E.speak(f"Voice changed to {key}. How do I sound?", allow_interrupt=False,
+                                                force_voice=True), daemon=True).start()
+    return {"ok": True, "voice": persona_voice(key)}
+
+
+@app.post("/api/model")
+async def api_model(request: Request):
+    body = await request.json()
+    name = str(body.get("name", ""))
+    if S.models and name not in S.models:
+        return {"ok": False, "error": "That model isn't installed."}
+    E.ollama_model = name
+    E.setting_set("ollama_model", name)
+    threading.Thread(target=E.warmup_ollama, daemon=True).start()
+    hub.post("ollama", {"ok": S.ollama_ok, "models": S.models, "model": name})
+    return {"ok": True}
+
+
+@app.post("/api/settings")
+async def api_settings(request: Request):
+    body = await request.json()
+    key, value = body.get("key"), body.get("value")
+    if key == "auto_lock_minutes" and value in (0, 5, 15, 30, 60):
+        E.setting_set(key, value)
+    elif key == "ui_modules" and isinstance(value, dict):
+        E.setting_set(key, {m: bool(value.get(m, True)) for m in MODULES})
+    elif key == "ui_appearance" and isinstance(value, dict):
+        E.setting_set(key, {"accent": str(value.get("accent", "violet"))[:12], "text": str(value.get("text", "default"))[:12],
+                            "motion": bool(value.get("motion", True))})
+    elif key == "privacy_redlines" and isinstance(value, dict):
+        E.setting_set(key, {k: bool(value.get(k, True)) for k in DEFAULT_REDLINES})
+        print("[Privacy] Red-lines updated")
+    elif key == "display_name" and isinstance(value, str):
+        E.setting_set(key, value.strip()[:40])
+    elif key == "setup_seen":
+        E.setting_set(key, True)
+    else:
+        return JSONResponse({"error": "unknown setting"}, status_code=400)
+    return {"ok": True}
+
+
+# ---------- productivity: tasks, reminders, notes, pomodoro (Screens 7 and 8)
+@app.get("/api/tasks")
+def api_tasks():
+    return [{**t, "i": n} for n, t in enumerate(E.load_todos())]
+
+
+@app.post("/api/tasks")
+async def api_tasks_add(request: Request):
+    body = await request.json()
+    task = str(body.get("task", "")).strip()
+    if not task:
+        return {"ok": False}
+    return {"ok": True, "id": E.vault().add_item("task", task[:300], body.get("priority"))}
+
+
+@app.put("/api/tasks/{task_id}")
+async def api_task_edit(task_id: int, request: Request):
+    body = await request.json()
+    task, priority = str(body.get("task", "")).strip()[:300], body.get("priority")
+    E.vault().update_item(task_id, title=task or None, priority=priority if priority in ("high", "medium", "low") else None,
+                          done=body["done"] if isinstance(body.get("done"), bool) else None)
+    return {"ok": True}
+
+
+@app.delete("/api/tasks/{task_id}")
+def api_task_delete(task_id: int):
+    E.vault().delete_item(task_id)
+    return {"ok": True}
+
+
+@app.post("/api/tasks/clear_done")
+def api_tasks_clear():
+    E.clear_todos()
+    return {"ok": True}
+
+
+@app.get("/api/reminders")
+def api_reminders():
+    return sorted(({"id": r["id"], "message": r["title"], "time": r["due_at"], "due": r["done"]}
+                   for r in E.vault().items("reminder")), key=lambda r: r["time"])
+
+
+@app.post("/api/reminders")
+async def api_reminders_add(request: Request):
+    body = await request.json()
+    msg = str(body.get("message", "")).strip()
+    if not msg:
+        return {"ok": False}
+    try:
+        if body.get("at"):
+            due = datetime.datetime.fromisoformat(str(body["at"]))
         else:
-            self.ocr_text.pack_forget()
-        self.toggle_btn.configure(text="Hide" if self.ocr_shown else "Show")
+            due = datetime.datetime.now() + datetime.timedelta(minutes=max(1, min(int(body.get("minutes", 15)), 60 * 24 * 7)))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "That time isn't valid."}
+    if due.tzinfo or due <= datetime.datetime.now():
+        return {"ok": False, "error": "Choose a time in the future."}
+    E.add_reminder(msg[:200], due)
+    return {"ok": True}
 
-    def toggle_watch(self):
-        on = bool(self.watch.get())
-        msg = E.start_screen_watcher() if on else E.stop_screen_watcher()
-        self.watch.configure(text="On" if on else "Off")
-        print(f"[True Sight] {msg}")
 
-    def scan(self):
-        if str(self.scan_btn.cget("state")) == "disabled":
-            return
-        question = self.ask.get().strip() or "Describe what is on this screen."
-        self.scan_btn.configure(state="disabled")
-        self.answer.configure(text="Reading the screen with Windows OCR...", text_color=MUTE)
-        self.timing.configure(text="")
-        self.progress.configure(mode="indeterminate")
-        self.progress.start()
-        self.app.withdraw_for_capture()
-        threading.Thread(target=self._scan_worker, args=(question,), daemon=True).start()
+@app.delete("/api/reminders/{reminder_id}")
+def api_reminder_delete(reminder_id: int):
+    E.vault().delete_item(reminder_id)
+    return {"ok": True}
 
-    def _scan_worker(self, question):
-        time.sleep(0.4)  # let the window finish hiding
+
+@app.get("/api/habits")
+def api_habits():
+    today = datetime.date.today().isoformat()
+    return [{**h, "today": today in h["dates"], "dates": h["dates"][-60:]} for h in E.vault().habits()]
+
+
+@app.post("/api/habits")
+async def api_habits_track(request: Request):
+    body = await request.json()
+    name = str(body.get("name", "")).strip()[:60]
+    return {"ok": bool(name), "message": E.track_habit(name) if name else ""}
+
+
+@app.delete("/api/habits/{habit_id}")
+def api_habit_delete(habit_id: int):
+    E.vault().delete_habit(habit_id)
+    return {"ok": True}
+
+
+@app.get("/api/notes")
+def api_notes():
+    return E.vault().notes()
+
+
+@app.post("/api/notes")
+async def api_notes_add(request: Request):
+    body = await request.json()
+    content = str(body.get("content", "")).strip()
+    return {"ok": bool(content) and E.save_note(content[:5000])}
+
+
+@app.put("/api/notes/{note_id}")
+async def api_note_edit(note_id: int, request: Request):
+    body = await request.json()
+    content = str(body.get("content", "")).strip()
+    if content:
+        E.vault().update_note(note_id, content[:5000])
+    return {"ok": bool(content)}
+
+
+@app.delete("/api/notes/{note_id}")
+def api_note_delete(note_id: int):
+    E.vault().delete_note(note_id)
+    return {"ok": True}
+
+
+@app.post("/api/pomodoro")
+async def api_pomodoro(request: Request):
+    body = await request.json()
+    action = body.get("action")
+    if action == "start":
+        try:
+            work, rest = max(1, min(int(body.get("work", 25)), 180)), max(1, min(int(body.get("rest", 5)), 60))
+        except (TypeError, ValueError):
+            work, rest = 25, 5
+        msg = E.start_pomodoro(work, rest)
+    else:
+        msg = {"pause": E.pause_pomodoro, "resume": E.resume_pomodoro}.get(action, E.stop_pomodoro)()
+    print(f"[Pomodoro] {msg}")
+    return {"ok": True, "message": msg, "pomodoro": pomo_state()}
+
+
+# ---------- memory ("Brain")
+@app.get("/api/memory")
+def api_memory():
+    return [{"key": k, "value": v.get("value", "") if isinstance(v, dict) else v,
+             "updated": v.get("updated", v.get("timestamp", "")) if isinstance(v, dict) else ""}
+            for k, v in E.load_memory().items()]
+
+
+@app.post("/api/memory")
+async def api_memory_add(request: Request):
+    body = await request.json()
+    key, value = str(body.get("key", "")).strip(), str(body.get("value", "")).strip()
+    if not key or not value:
+        return {"ok": False}
+    E.remember_fact(key[:80], value[:500])
+    return {"ok": True}
+
+
+@app.delete("/api/memory/{key}")
+def api_memory_forget(key: str):
+    E.forget_fact(key)
+    return {"ok": True}
+
+
+# ---------- search
+@app.get("/api/search")
+def api_search(q: str = ""):
+    q = q.strip()
+    if len(q) < 2:
+        return {"conversations": [], "notes": [], "tasks": [], "facts": []}
+    like = f"%{q}%"
+    ql = q.lower()
+    conv = E.vault().read("SELECT role, content, created_at, session_id FROM Messages WHERE content LIKE ? ORDER BY msg_id DESC LIMIT 30", (like,))
+    return {"conversations": [{"role": r, "content": c, "timestamp": t, "session": sid} for r, c, t, sid in conv],
+            "notes": [n for n in E.vault().notes(5000) if ql in n["content"].lower()][:20],
+            "tasks": [t for t in api_tasks() if ql in t["task"].lower()],
+            "facts": [f for f in api_memory() if ql in f["key"].lower() or ql in str(f["value"]).lower()]}
+
+
+# ---------- library (workspace files)
+@app.get("/api/library")
+def api_library():
+    ws_dir = workspace_dir()
+    files = []
+    for name in os.listdir(ws_dir):
+        p = os.path.join(ws_dir, name)
+        if os.path.isfile(p):
+            st = os.stat(p)
+            files.append({"name": name, "kb": round(st.st_size / 1024, 1),
+                          "modified": datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="minutes")})
+    return sorted(files, key=lambda f: f["modified"], reverse=True)
+
+
+@app.post("/api/open")
+async def api_open(request: Request):
+    body = await request.json()
+    target = body.get("target")
+    if target == "data":
+        os.startfile(E.APP_DIR)
+    elif target == "workspace":
+        os.startfile(workspace_dir())
+    elif target == "file":
+        ws_dir = os.path.realpath(workspace_dir())
+        p = os.path.realpath(os.path.join(ws_dir, str(body.get("name", ""))))
+        if not p.startswith(ws_dir + os.sep) or not os.path.isfile(p):
+            return {"ok": False, "error": "Only files inside the workspace can be opened."}
+        if E.is_redlined(p):
+            return {"ok": False, "error": "That file is covered by a privacy red-line (Settings > Permissions)."}
+        os.startfile(p)
+    elif target == "ollama_download":
+        webbrowser.open("https://ollama.com/download")
+    else:
+        return {"ok": False}
+    return {"ok": True}
+
+
+# ---------- True Sight / Local Analysis (UC-07, UC-08)
+@app.post("/api/truesight/scan")
+async def api_scan(request: Request):
+    body = await request.json()
+    if S.scanning:
+        return {"ok": False, "error": "A scan is already running."}
+    question = str(body.get("question", "")).strip() or "Describe what is on this screen."
+    S.scanning = True
+    threading.Thread(target=scan_worker, args=(question, bool(body.get("hide", True))), daemon=True).start()
+    return {"ok": True}
+
+
+def scan_worker(question, hide):
+    hwnd = None
+    try:
+        hub.post("scan_stage", "Reading the screen with Windows.Media.Ocr...")
+        if hide:
+            time.sleep(0.15)
+            hwnd = hide_window()
+            time.sleep(0.45)  # let the window finish hiding so OCR reads the app behind it
         start = time.time()
         try:
             text = E.ocr_screen()
         except Exception as e:
-            self.app.post("scan_done", (None, f"True Sight couldn't read the screen: {e}", None, ""))
+            hub.post("scan_done", {"text": None, "answer": f"True Sight couldn't read the screen: {e}"})
             return
         finally:
-            self.app.post("restore_window", None)
+            if hide:
+                show_window(hwnd)
         ocr_time = time.time() - start
         if not text:
-            self.app.post("scan_done", ("", "I couldn't find any readable text on your screen.", None, ""))
+            hub.post("scan_done", {"text": "", "answer": "I couldn't find any readable text on your screen."})
             return
-        self.app.post("scan_stage", "Asking the local AI about the screen text...")
+        model = E.choose_model()
+        hub.post("scan_stage", f"Asking {model} about the screen text...")
         try:
             ans = E.ask_about_screen_text(text, f"{question} Answer in at most 3 short sentences, suitable for speaking aloud.",
                                           E.TRUE_SIGHT_MAX_REPLY_TOKENS)
         except E.requests.exceptions.ConnectionError:
-            self.app.post("scan_done", (text, "Ollama is not running. Please start Ollama first.", None, ""))
-            self.app.post("ollama_down", None)
+            hub.post("scan_done", {"text": text, "answer": "Ollama is not running. Please start Ollama first."})
+            ollama_down()
             return
         except Exception as e:
-            self.app.post("scan_done", (text, f"True Sight couldn't analyse the screen: {e}", None, ""))
+            hub.post("scan_done", {"text": text, "answer": f"True Sight couldn't analyse the screen: {e}"})
             return
         total = time.time() - start
         E.record_metric("true_sight_s", total)
-        self.app.post("scan_done", (text, ans, total, f"OCR {ocr_time:.1f} s + analysis {total - ocr_time:.1f} s"))
+        print(f"[True Sight] OCR {ocr_time:.1f} s + analysis {total - ocr_time:.1f} s = {total:.1f} s")
+        hub.post("scan_done", {"text": text, "answer": ans, "total": round(total, 2), "ocr": round(ocr_time, 2),
+                               "llm": round(total - ocr_time, 2), "model": model})
         if E.voice_mode:
             threading.Thread(target=lambda: E.speak(ans, allow_interrupt=False), daemon=True).start()
-
-    def done(self, text, ans, total, detail):
-        self.progress.stop()
-        self.progress.configure(mode="determinate")
-        self.progress.set(0)
-        self.scan_btn.configure(state="normal")
-        self.answer.configure(text=ans, text_color=INK)
-        self.timing.configure(text=f"{total:.1f} s total: {detail} (target 5 s)" if total else "")
-        if text is not None:
-            self.ocr_text.configure(state="normal")
-            self.ocr_text.delete("1.0", "end")
-            self.ocr_text.insert("end", text or "(no text found)")
-            self.ocr_text.configure(state="disabled")
+    finally:
+        S.scanning = False
 
 
-# ---------------------------------------------------------------- S5 Productivity
-class ProductivityScreen(Screen):
-    title, trace = "Productivity", "S5 · US-09, US-11, US-12, US-13"
-
-    def __init__(self, app):
-        super().__init__(app)
-        self.grid_columnconfigure((0, 1, 2), weight=1, uniform="p")
-        self.grid_rowconfigure(1, weight=1)
-        label(self, "Productivity", 20, "bold").grid(row=0, column=0, sticky="w", pady=(0, 10))
-
-        pomo = Card(self, "Pomodoro")
-        pomo.grid(row=1, column=0, sticky="nsew", padx=(0, 6))
-        self.ring = tk.Canvas(pomo, width=160, height=160, highlightthickness=0, bd=0)
-        self.ring.pack(pady=6)
-        self.phase = label(pomo, "", 12, color=MUTE)
-        self.phase.pack()
-        row = ctk.CTkFrame(pomo, fg_color="transparent")
-        row.pack(pady=10)
-        self.pomo_btn = button(row, "Start", self.start_pomo, primary=True, width=90)
-        self.pomo_btn.pack(side="left", padx=4)
-        button(row, "Stop", self.stop_pomo, width=90).pack(side="left", padx=4)
-        label(pomo, "25 min focus, 5 min break. Breaks are announced aloud.\nSay \"start pomodoro\".",
-              11, color=MUTE).pack(padx=16, pady=(0, 14))
-
-        todo = Card(self, "To-do")
-        todo.grid(row=1, column=1, sticky="nsew", padx=6)
-        self.todo_card = todo
-        self.todo_box = ctk.CTkScrollableFrame(todo, fg_color="transparent", height=220)
-        self.todo_box.pack(fill="both", expand=True, padx=8)
-        add = ctk.CTkFrame(todo, fg_color="transparent")
-        add.pack(fill="x", padx=16, pady=8)
-        self.todo_in = ctk.CTkEntry(add, placeholder_text="Add a task...", height=32, border_color=LINE)
-        self.todo_in.pack(side="left", fill="x", expand=True)
-        self.todo_in.bind("<Return>", lambda e: self.add_todo())
-        button(add, "Add", self.add_todo, width=60).pack(side="left", padx=(6, 0))
-        foot = ctk.CTkFrame(todo, fg_color="transparent")
-        foot.pack(fill="x", padx=12, pady=(0, 10))
-        link(foot, "Clear completed", self.clear_done).pack(side="left")
-        label(foot, 'Say "complete task 2"', 11, color=MUTE).pack(side="right")
-
-        notes = Card(self, "Notes")
-        notes.grid(row=1, column=2, sticky="nsew", padx=(6, 0))
-        self.note_box = ctk.CTkScrollableFrame(notes, fg_color="transparent", height=120)
-        self.note_box.pack(fill="x", padx=8)
-        addn = ctk.CTkFrame(notes, fg_color="transparent")
-        addn.pack(fill="x", padx=16, pady=8)
-        self.note_in = ctk.CTkEntry(addn, placeholder_text="Write a note...", height=32, border_color=LINE)
-        self.note_in.pack(side="left", fill="x", expand=True)
-        self.note_in.bind("<Return>", lambda e: self.add_note())
-        button(addn, "Save", self.add_note, width=60).pack(side="left", padx=(6, 0))
-        label(notes, "Reminders", 14, "bold").pack(fill="x", padx=16, pady=(6, 2))
-        self.rem_box = ctk.CTkFrame(notes, fg_color="transparent")
-        self.rem_box.pack(fill="x", padx=16)
-        addr = ctk.CTkFrame(notes, fg_color="transparent")
-        addr.pack(fill="x", padx=16, pady=(6, 14))
-        self.rem_in = ctk.CTkEntry(addr, placeholder_text="Remind me to...", height=32, border_color=LINE)
-        self.rem_in.pack(side="left", fill="x", expand=True)
-        self.rem_min = ctk.CTkOptionMenu(addr, values=["5 min", "15 min", "30 min", "60 min"], width=80,
-                                         fg_color=PANEL, button_color=PANEL, text_color=INK, button_hover_color=LINE)
-        self.rem_min.set("15 min")
-        self.rem_min.pack(side="left", padx=6)
-        button(addr, "Set", self.add_reminder, width=50).pack(side="left")
-
-    def start_pomo(self):
-        print(f"[Pomodoro] {E.start_pomodoro()}")
-        self.tick()
-
-    def stop_pomo(self):
-        print(f"[Pomodoro] {E.stop_pomodoro()}")
-        self.tick()
-
-    def tick(self):
-        c = self.ring
-        c.configure(bg=col(WIN))
-        c.delete("all")
-        c.create_oval(14, 14, 146, 146, outline=col(LINE), width=10)
-        left, frac, phase = self.app.pomo_state()
-        if frac > 0:
-            c.create_arc(14, 14, 146, 146, start=90, extent=-360 * frac, style="arc", outline=col(ACCENT), width=10)
-        c.create_text(80, 80, text=fmt_mmss(left) if E.pomodoro_active else "25:00", fill=col(INK),
-                      font=(FONT, 26, "bold"))
-        self.phase.configure(text=phase)
-        self.pomo_btn.configure(state="disabled" if E.pomodoro_active else "normal")
-
-    def refresh(self):
-        for w in self.todo_box.winfo_children():
-            w.destroy()
-        todos = E.load_todos()
-        open_n = sum(1 for t in todos if not t.get("done"))
-        self.todo_card.title.configure(text=f"To-do  ·  {open_n} open")
-        if not todos:
-            label(self.todo_box, 'No tasks yet. Add one below or say "add task ..."', 12, color=MUTE,
-                  wraplength=240).pack(anchor="w", padx=8, pady=6)
-        for i, t in enumerate(todos):
-            self.app.todo_checkbox(self.todo_box, i, t).pack(anchor="w", padx=8, pady=3)
-        for w in self.note_box.winfo_children():
-            w.destroy()
-        notes = E.db_read("SELECT content, timestamp FROM notes ORDER BY id DESC LIMIT 20")
-        if not notes:
-            label(self.note_box, 'No notes yet. Say "take a note ..." or write one below.', 12, color=MUTE,
-                  wraplength=240).pack(anchor="w", padx=8, pady=6)
-        for content, ts in notes:
-            label(self.note_box, content, 13, wraplength=250).pack(anchor="w", padx=8)
-            label(self.note_box, ts.replace("T", " ")[:16], 11, color=MUTE).pack(anchor="w", padx=8, pady=(0, 6))
-        for w in self.rem_box.winfo_children():
-            w.destroy()
-        upcoming = self.app.upcoming_reminders()
-        if not upcoming:
-            label(self.rem_box, "No upcoming reminders.", 12, color=MUTE).pack(anchor="w")
-        for r in upcoming[:4]:
-            label(self.rem_box, f"{r['message']}  ·  {r['time'][11:16]}", 12).pack(anchor="w")
-
-    def add_todo(self):
-        v = self.todo_in.get().strip()
-        if v:
-            E.add_todo(v)
-            self.todo_in.delete(0, "end")
-            self.app.refresh_all()
-
-    def clear_done(self):
-        E.clear_todos()
-        self.app.refresh_all()
-
-    def add_note(self):
-        v = self.note_in.get().strip()
-        if v:
-            E.save_note(v)
-            self.note_in.delete(0, "end")
-            self.app.toast("Note saved")
-            self.refresh()
-
-    def add_reminder(self):
-        v = self.rem_in.get().strip()
-        if v:
-            minutes = int(self.rem_min.get().split()[0])
-            E.set_reminder(v, minutes)
-            self.rem_in.delete(0, "end")
-            self.app.toast(f"Reminder set for {minutes} minutes from now")
-            self.app.refresh_all()
+# ---------- metrics, timeline (Desktop View, Timeline)
+@app.get("/api/metrics")
+def api_metrics():
+    import psutil
+    times = E.vault().metric_values("response_time_s", 20)
+    ts = E.vault().metric_values("true_sight_s", 1)
+    mem = psutil.virtual_memory()
+    drive = os.environ.get("SystemDrive", "C:") + "\\"
+    disk = psutil.disk_usage(drive)
+    counts = {"messages": E.vault().read("SELECT COUNT(*) FROM Messages")[0][0],
+              "notes": E.vault().read("SELECT COUNT(*) FROM NotesAndFacts WHERE kind = 'note'")[0][0],
+              "tasks": len(E.load_todos()), "facts": len(E.load_memory())}
+    return {"chaos_mb": round(E.get_chaos_memory_mb()), "ram_limit": E.RAM_LIMIT_MB,
+            "response_times": [round(t, 2) for t in times],
+            "avg_response": round(sum(times) / len(times), 2) if times else None,
+            "true_sight": round(ts[0], 2) if ts else None,
+            "cpu": round(psutil.cpu_percent(interval=None)), "ram_percent": round(mem.percent),
+            "ram_total_gb": round(mem.total / 1024 ** 3, 1), "disk_percent": round(disk.percent),
+            "battery": battery(), "counts": counts, "db_kb": db_size_kb(),
+            "pomodoro": pomo_state(), "next_reminder": next((r for r in api_reminders() if not r["due"]), None)}
 
 
-# ---------------------------------------------------------------- S6 Memory and History
-class MemoryScreen(Screen):
-    title, trace = "Memory and History", "S6 · US-04, US-10, US-16, UC-20"
-
-    def __init__(self, app):
-        super().__init__(app)
-        self.grid_columnconfigure((0, 1), weight=1, uniform="m")
-        self.grid_rowconfigure(1, weight=1)
-        label(self, "Memory and History", 20, "bold").grid(row=0, column=0, sticky="w", pady=(0, 10))
-        facts = Card(self, "Remembered facts")
-        facts.grid(row=1, column=0, sticky="nsew", padx=(0, 6))
-        self.fact_box = ctk.CTkScrollableFrame(facts, fg_color="transparent")
-        self.fact_box.pack(fill="both", expand=True, padx=8)
-        label(facts, 'Say "remember my X is Y" or "forget my X"', 11, color=MUTE).pack(fill="x", padx=16, pady=(4, 12))
-        hist = Card(self, "Conversation history  ·  last 30 messages")
-        hist.grid(row=1, column=1, sticky="nsew", padx=(6, 0))
-        self.hist_box = ctk.CTkScrollableFrame(hist, fg_color="transparent")
-        self.hist_box.pack(fill="both", expand=True, padx=8)
-        foot = ctk.CTkFrame(hist, fg_color="transparent")
-        foot.pack(fill="x", padx=16, pady=(6, 14))
-        self.clear_btn = button(foot, "Clear history", self.ask_clear, danger=True, width=130)
-        self.clear_btn.pack(anchor="w")
-        self.confirm = ctk.CTkFrame(foot, fg_color=BAD_SOFT, border_width=1, border_color=BAD, corner_radius=8)
-        label(self.confirm, "Clear all conversation history?", 13, "bold").pack(anchor="w", padx=12, pady=(10, 0))
-        label(self.confirm, "Notes, facts and tasks are kept. This cannot be undone.", 12).pack(anchor="w", padx=12)
-        r = ctk.CTkFrame(self.confirm, fg_color="transparent")
-        r.pack(anchor="w", padx=12, pady=10)
-        button(r, "Cancel", lambda: self.confirm.pack_forget(), width=80).pack(side="left")
-        button(r, "Clear history", self.do_clear, danger=True, width=120).pack(side="left", padx=8)
-
-    def refresh(self):
-        for w in self.fact_box.winfo_children():
-            w.destroy()
-        mem = E.load_memory()
-        if not mem:
-            label(self.fact_box, "Nothing remembered yet.", 12, color=MUTE).pack(anchor="w", padx=8, pady=6)
-        for key, v in mem.items():
-            row = ctk.CTkFrame(self.fact_box, fg_color="transparent")
-            row.pack(fill="x", padx=4, pady=2)
-            label(row, key, 13, "bold", width=130).pack(side="left")
-            label(row, str(v.get("value", "")), 13, wraplength=200).pack(side="left", fill="x", expand=True)
-            link(row, "Forget", lambda k=key: self.forget(k)).pack(side="right")
-        for w in self.hist_box.winfo_children():
-            w.destroy()
-        hist = list(reversed(E.load_history(limit=30)))
-        if not hist:
-            label(self.hist_box, "No conversation history yet.", 12, color=MUTE).pack(anchor="w", padx=8, pady=6)
-        for m in hist:
-            who = "You" if m["role"] == "user" else "CHAOS"
-            label(self.hist_box, f"{m['timestamp'][11:16]}  {who}: {m['content'][:160]}", 12,
-                  wraplength=380).pack(anchor="w", padx=8, pady=1)
-        self.clear_btn.configure(state="normal" if hist else "disabled")
-
-    def forget(self, key):
-        E.forget_fact(key)
-        self.app.toast(f"Forgot {key}")
-        self.refresh()
-
-    def ask_clear(self):
-        self.confirm.pack(fill="x", pady=(10, 0))
-
-    def do_clear(self):
-        E.db_write("DELETE FROM conversations")
-        E.conversation_context.clear()
-        E.store_save("llm_context", [])
-        self.confirm.pack_forget()
-        self.app.toast("Conversation history cleared")
-        self.refresh()
+@app.get("/api/timeline")
+def api_timeline(limit: int = 200):
+    lines = list(LOG_LINES)[-min(limit, 600):]
+    return [{"time": datetime.datetime.fromtimestamp(t).strftime("%H:%M:%S"), "text": text} for t, text in reversed(lines)]
 
 
-# ---------------------------------------------------------------- S7 Settings
-class SettingsScreen(Screen):
-    title, trace = "Settings (Device Owner)", "S7 · US-14, US-15, US-18"
-    PERSONAS = ["butler", "jarvis", "friday", "alfred", "professional", "casual", "friendly", "wizard",
-                "narrator", "coach", "egirl", "pirate", "female", "male"]
-    AUTOLOCK = {"5 minutes": 5, "15 minutes": 15, "30 minutes": 30, "Never": 0}
-
-    def __init__(self, app):
-        super().__init__(app)
-        self.grid_columnconfigure(0, weight=3)
-        self.grid_columnconfigure(1, weight=2)
-        label(self, "Settings", 20, "bold").grid(row=0, column=0, sticky="w", pady=(0, 10))
-        prefs = Card(self, "Preferences")
-        prefs.grid(row=1, column=0, sticky="nsew", padx=(0, 6))
-        g = ctk.CTkFrame(prefs, fg_color="transparent")
-        g.pack(fill="x", padx=16, pady=(0, 14))
-        g.grid_columnconfigure(1, weight=1)
-
-        def row(r, text):
-            label(g, text, 13).grid(row=r, column=0, sticky="w", pady=7, padx=(0, 16))
-
-        menu_style = dict(fg_color=PANEL, button_color=PANEL, text_color=INK, button_hover_color=LINE,
-                          dropdown_font=F(12), font=F(13), width=230)
-        row(0, "Voice persona")
-        pr = ctk.CTkFrame(g, fg_color="transparent")
-        pr.grid(row=0, column=1, sticky="w")
-        self.persona = ctk.CTkOptionMenu(pr, values=self.PERSONAS, command=self.set_persona, **menu_style)
-        self.persona.pack(side="left")
-        link(pr, "Play sample", self.sample).pack(side="left", padx=8)
-        row(1, "Voice output")
-        self.voice_out = switch(g, "Speak replies aloud", self.set_voice_out, on=E.voice_mode)
-        self.voice_out.grid(row=1, column=1, sticky="w")
-        row(2, "Input mode")
-        self.mode = ctk.CTkSegmentedButton(g, values=["Voice", "Type"], command=self.set_mode,
-                                           selected_color=ACCENT, selected_hover_color=ACCENT_HOVER, font=F(13))
-        self.mode.grid(row=2, column=1, sticky="w")
-        row(3, "Wake word")
-        self.wake = switch(g, 'Listen for "Hey CHAOS"', self.set_wake, on=bool(getattr(E, "wake_word_active", False)))
-        self.wake.grid(row=3, column=1, sticky="w")
-        row(4, "AI model")
-        self.model = ctk.CTkOptionMenu(g, values=[E.ollama_model], command=self.set_model, **menu_style)
-        self.model.grid(row=4, column=1, sticky="w")
-        row(5, "AI brain")
-        self.brain = switch(g, "Answer open questions with the local model", self.set_brain, on=E.ollama_enabled)
-        self.brain.grid(row=5, column=1, sticky="w")
-        row(6, "Urdu mode")
-        self.urdu = switch(g, "Reply in Roman Urdu", self.set_urdu, on=E.urdu_mode)
-        self.urdu.grid(row=6, column=1, sticky="w")
-        label(g, "Changes save instantly to chaos_data.db", 11, color=MUTE).grid(row=7, column=1, sticky="w", pady=(8, 0))
-
-        sec = Card(self, "Privacy and security")
-        sec.grid(row=1, column=1, sticky="nsew", padx=(6, 0))
-        s = ctk.CTkFrame(sec, fg_color="transparent")
-        s.pack(fill="x", padx=16, pady=(0, 14))
-        label(s, "Offline mode", 13, "bold").pack(anchor="w")
-        off = switch(s, "On, locked. Changed only in the config file.", None, on=E.OFFLINE_MODE)
-        off.configure(state="disabled")
-        off.pack(anchor="w", pady=(2, 10))
-        label(s, "PIN lock", 13, "bold").pack(anchor="w")
-        self.pin_state = label(s, "", 12, color=MUTE)
-        self.pin_state.pack(anchor="w")
-        pr2 = ctk.CTkFrame(s, fg_color="transparent")
-        pr2.pack(anchor="w", pady=(2, 10))
-        self.pin_btn = link(pr2, "Set a PIN", self.set_pin)
-        self.pin_btn.pack(side="left")
-        self.pin_remove = link(pr2, "Remove PIN", self.remove_pin)
-        self.pin_remove.pack(side="left", padx=8)
-        label(s, "Auto-lock", 13, "bold").pack(anchor="w")
-        self.autolock = ctk.CTkOptionMenu(s, values=list(self.AUTOLOCK), command=self.set_autolock,
-                                          **{**menu_style, "width": 160})
-        self.autolock.pack(anchor="w", pady=(2, 10))
-        label(s, "Stored data", 13, "bold").pack(anchor="w")
-        self.data_lbl = label(s, "", 11, color=MUTE, wraplength=280)
-        self.data_lbl.pack(anchor="w")
-        link(s, "Export history to a file", self.export).pack(anchor="w")
-        link(s, "Open data folder", lambda: os.startfile(E.APP_DIR)).pack(anchor="w")
-        link(s, "Run system check", lambda: app.show("setup")).pack(anchor="w")
-
-    def on_show(self):
-        key = E.setting_get("persona_key") or "butler"
-        if key not in self.PERSONAS:
-            self.persona.configure(values=self.PERSONAS + [key])
-        self.persona.set(key)
-        self.mode.set("Voice" if self.e.listening else "Type")
-        models = ollama_models() or [E.ollama_model]
-        self.model.configure(values=models)
-        self.model.set(next((m for m in models if m.split(":")[0] == E.ollama_model.split(":")[0]), E.ollama_model))
-        has_pin = bool(E.setting_get("pin_hash"))
-        self.pin_state.configure(text="On" if has_pin else "Off: anyone at this PC can open CHAOS")
-        self.pin_btn.configure(text="Change PIN" if has_pin else "Set a PIN")
-        self.pin_remove.configure(state="normal" if has_pin else "disabled")
-        mins = E.setting_get("auto_lock_minutes", 15)
-        self.autolock.set(next((k for k, v in self.AUTOLOCK.items() if v == mins), "15 minutes"))
-        try:
-            size = os.path.getsize(E.DB_PATH) / 1024
-        except OSError:
-            size = 0
-        self.data_lbl.configure(text=f"{E.DB_PATH}  ({size:.0f} KB)")
-
-    def set_persona(self, key):
-        E.current_voice = E.VOICE_MAP.get(key, E.current_voice)
-        E.setting_set("persona_key", key)
-        E.save_preferences()
-        self.app.refresh_all()
-        self.sample()
-
-    def sample(self):
-        key = E.setting_get("persona_key") or "butler"
-        threading.Thread(target=lambda: E.speak(f"Voice changed to {key}. How do I sound?", allow_interrupt=False,
-                                                force_voice=True), daemon=True).start()
-
-    def set_voice_out(self):
-        E.voice_mode = bool(self.voice_out.get())
-        E.save_preferences()
-
-    def set_mode(self, value):
-        self.app.set_listening(value == "Voice")
-
-    def set_wake(self):
-        print(E.start_wake_word_detection() if self.wake.get() else E.stop_wake_word_detection())
-
-    def set_model(self, name):
-        E.ollama_model = name
-        E.setting_set("ollama_model", name)
-        self.app.update_bar()
-        threading.Thread(target=E.warmup_ollama, daemon=True).start()
-
-    def set_brain(self):
-        E.ollama_enabled = bool(self.brain.get())
-        E.save_preferences()
-
-    def set_urdu(self):
-        E.urdu_mode = bool(self.urdu.get())
-        E.save_preferences()
-
-    def set_autolock(self, value):
-        E.setting_set("auto_lock_minutes", self.AUTOLOCK[value])
-
-    def set_pin(self):
-        PinDialog(self.app, change=bool(E.setting_get("pin_hash")), on_done=self.on_show)
-
-    def remove_pin(self):
-        PinDialog(self.app, change=True, remove=True, on_done=self.on_show)
-
-    def export(self):
-        folder = os.path.join(E.APP_DIR, "workspace")
-        os.makedirs(folder, exist_ok=True)
-        ok, result = E.export_conversation(folder)
-        if ok:
-            self.app.toast(f"Exported to {result}")
-            os.startfile(folder)
-        else:
-            self.app.toast(result)
+# ---------- custom gestures
+@app.get("/api/gestures")
+def api_gestures():
+    import gesture_actions
+    return {"available": gestures.available, "status": gestures.status, "builtin": gesture_actions.BUILTIN,
+            "poses": gesture_actions.CUSTOM_POSES, "actions": sorted(gesture_actions.ACTIONS),
+            "custom": gesture_actions.load(os.path.join(E.APP_DIR, "chaos_gestures.json"))}
 
 
-class PinDialog(ctk.CTkToplevel):
-    def __init__(self, app, change=False, remove=False, on_done=None):
-        super().__init__(app)
-        self.app, self.change, self.remove, self.on_done = app, change, remove, on_done
-        self.title("Remove PIN" if remove else ("Change PIN" if change else "Set a PIN"))
-        self.geometry("340x320")
-        self.resizable(False, False)
-        self.configure(fg_color=WIN)
-        self.transient(app)
-        self.after(100, self.grab_set)
-        f = ctk.CTkFrame(self, fg_color="transparent")
-        f.pack(fill="both", expand=True, padx=24, pady=20)
-        self.cur = self.new = self.again = None
-        if change:
-            label(f, "Current PIN", 12, color=MUTE).pack(anchor="w")
-            self.cur = ctk.CTkEntry(f, show="•", border_color=LINE)
-            self.cur.pack(fill="x", pady=(0, 10))
-        if not remove:
-            label(f, "New PIN (4 to 6 digits)", 12, color=MUTE).pack(anchor="w")
-            self.new = ctk.CTkEntry(f, show="•", border_color=LINE)
-            self.new.pack(fill="x", pady=(0, 10))
-            label(f, "New PIN again", 12, color=MUTE).pack(anchor="w")
-            self.again = ctk.CTkEntry(f, show="•", border_color=LINE)
-            self.again.pack(fill="x")
-        self.err = label(f, "", 12, color=BAD)
-        self.err.pack(anchor="w", pady=8)
-        button(f, "Remove PIN" if remove else "Save PIN", self.save, primary=not remove, danger=remove).pack(fill="x")
-
-    def save(self):
-        if self.cur is not None and not pin_matches(self.cur.get()):
-            self.err.configure(text="The current PIN is wrong.")
-            return
-        if self.remove:
-            E.db_write("DELETE FROM settings WHERE key = 'pin_hash'")
-            self.app.toast("PIN removed")
-        else:
-            new = self.new.get()
-            if not (new.isdigit() and 4 <= len(new) <= 6):
-                self.err.configure(text="Use 4 to 6 digits.")
-                return
-            if new != self.again.get():
-                self.err.configure(text="The two PINs don't match.")
-                return
-            E.setting_set("pin_hash", pin_record(new))
-            self.app.toast("PIN saved. CHAOS will ask for it at start and after auto-lock.")
-        if self.on_done:
-            self.on_done()
-        self.destroy()
+@app.post("/api/gestures")
+async def api_gestures_save(request: Request):
+    import gesture_actions
+    body = await request.json()
+    pose, action = body.get("pose"), body.get("action") or None
+    if pose not in gesture_actions.CUSTOM_POSES or (action and action not in gesture_actions.ACTIONS):
+        return {"ok": False}
+    gesture_actions.save(os.path.join(E.APP_DIR, "chaos_gestures.json"), pose, action)
+    return {"ok": True}
 
 
-# ---------------------------------------------------------------- S8 Performance
-class PerformanceScreen(Screen):
-    title, trace = "Performance (Device Owner)", "S8 · US-17, UC-21"
-
-    def __init__(self, app):
-        super().__init__(app)
-        self.grid_columnconfigure((0, 1, 2), weight=1, uniform="k")
-        self.grid_rowconfigure(2, weight=1)
-        head = ctk.CTkFrame(self, fg_color="transparent")
-        head.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        label(head, "Performance", 20, "bold").pack(side="left")
-        label(head, "measured live on this PC; targets from Deliverable 3", 12, color=MUTE).pack(side="left", padx=12, pady=(6, 0))
-        self.kpis = []
-        for i, (name, target) in enumerate([("CHAOS RAM", "limit 1024 MB (NFR-04)"),
-                                            ("Command response, last 20 avg", "target 2 s (NFR-01)"),
-                                            ("True Sight, last scan", "target 5 s (NFR-02)")]):
-            c = Card(self)
-            c.grid(row=1, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0 if i == 2 else 6))
-            label(c, name, 11, color=MUTE).pack(fill="x", padx=16, pady=(12, 0))
-            v = label(c, "-", 26, "bold")
-            v.pack(fill="x", padx=16)
-            bar = ctk.CTkProgressBar(c, height=8, progress_color=ACCENT)
-            bar.set(0)
-            bar.pack(fill="x", padx=16, pady=4)
-            t = label(c, target, 11, color=MUTE)
-            t.pack(fill="x", padx=16, pady=(0, 12))
-            self.kpis.append((v, bar, t, target))
-        chart = Card(self, "Response times, last 20 commands")
-        chart.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=(0, 6), pady=12)
-        self.chart = tk.Canvas(chart, height=190, highlightthickness=0, bd=0)
-        self.chart.pack(fill="both", expand=True, padx=16, pady=(0, 14))
-        side = ctk.CTkFrame(self, fg_color="transparent")
-        side.grid(row=2, column=2, sticky="nsew", padx=(6, 0), pady=12)
-        pc = Card(side, "PC health")
-        pc.pack(fill="x")
-        self.pc = label(pc, "", 12)
-        self.pc.pack(fill="x", padx=16, pady=(0, 14))
-        logc = Card(side, "Activity log")
-        logc.pack(fill="both", expand=True, pady=(12, 0))
-        self.log = ctk.CTkTextbox(logc, font=ctk.CTkFont(family="Consolas", size=11), fg_color=PANEL, text_color=MUTE)
-        self.log.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-
-    def refresh(self):
-        try:
-            ram = E.get_chaos_memory_mb()
-        except Exception:
-            ram = 0
-        times = [v for (v,) in E.db_read("SELECT value FROM metrics WHERE name = 'response_time_s' ORDER BY id DESC LIMIT 20")][::-1]
-        ts = E.db_read("SELECT value FROM metrics WHERE name = 'true_sight_s' ORDER BY id DESC LIMIT 1")
-        avg = sum(times) / len(times) if times else None
-        vals = [(f"{ram:.0f} MB", ram / 1024, ram <= 1024),
-                (f"{avg:.2f} s" if avg is not None else "no data yet", (avg or 0) / 2, avg is None or avg <= 2),
-                (f"{ts[0][0]:.1f} s" if ts else "no scan yet", (ts[0][0] / 5) if ts else 0, not ts or ts[0][0] <= 5)]
-        for (v, bar, t, target), (text, frac, ok) in zip(self.kpis, vals):
-            v.configure(text=text)
-            bar.set(min(1, frac))
-            bar.configure(progress_color=ACCENT if ok else BAD)
-            t.configure(text=f"{target}  ·  {'within' if ok else 'over'}", text_color=MUTE if ok else BAD)
-        self.draw_chart(times)
-        try:
-            import psutil
-            mem = psutil.virtual_memory()
-            disk = psutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
-            bat = psutil.sensors_battery()
-            lines = [f"CPU            {psutil.cpu_percent(interval=None):.0f}%",
-                     f"RAM            {mem.percent:.0f}% of {mem.total / 1e9:.1f} GB",
-                     f"Disk {os.environ.get('SystemDrive', 'C:')}        {disk.percent:.0f}% used"]
-            if bat:
-                lines.append(f"Battery        {bat.percent:.0f}%{', charging' if bat.power_plugged else ''}")
-            self.pc.configure(text="\n".join(lines), font=ctk.CTkFont(family="Consolas", size=12))
-        except Exception as e:
-            self.pc.configure(text=f"Unavailable: {e}")
-        self.log.configure(state="normal")
-        self.log.delete("1.0", "end")
-        self.log.insert("end", "\n".join(list(LOG_LINES)[-120:]))
-        self.log.see("end")
-        self.log.configure(state="disabled")
-
-    def draw_chart(self, data):
-        c = self.chart
-        c.configure(bg=col(WIN))
-        c.delete("all")
-        c.update_idletasks()
-        w, h = max(c.winfo_width(), 300), max(c.winfo_height(), 160)
-        left, bottom, top = 34, 22, 10
-        top_val = max(2.5, max(data) * 1.15 if data else 2.5)
-        y = lambda v: top + (h - top - bottom) * (1 - v / top_val)
-        for v in range(0, int(top_val) + 1):
-            c.create_line(left, y(v), w, y(v), fill=col(LINE))
-            c.create_text(left - 6, y(v), text=f"{v} s", anchor="e", fill=col(MUTE), font=(FONT, 9))
-        if not data:
-            c.create_text((left + w) / 2, h / 2, text="No commands timed yet. Give CHAOS a command.",
-                          fill=col(MUTE), font=(FONT, 10))
-        bw = (w - left - 6) / 20
-        for i, v in enumerate(data):
-            x = left + 4 + i * bw
-            c.create_rectangle(x, y(v), x + bw - 4, y(0), outline="", fill=col(ACCENT if v <= 2 else BAD))
-        c.create_line(left, y(2), w, y(2), fill=col(BAD), dash=(5, 4))
-        c.create_text(w - 2, y(2) - 8, text="2 s target", anchor="e", fill=col(MUTE), font=(FONT, 9))
+# ---------- system scan / setup (Screen 11)
+def system_scan():
+    import psutil
+    mem = psutil.virtual_memory()
+    drive = os.environ.get("SystemDrive", "C:") + "\\"
+    disk = psutil.disk_usage(drive)
+    gpu = gpu_info()
+    models = ollama_models()
+    if models is not None:
+        ollama_ok(models)
+    cores, threads = psutil.cpu_count(logical=False) or 0, psutil.cpu_count() or 0
+    free_gb, total_gb = mem.available / 1024 ** 3, mem.total / 1024 ** 3
+    win = platform.release()
+    try:
+        if int(platform.version().split(".")[2]) >= 22000:
+            win = "11"
+    except (IndexError, ValueError):
+        pass
+    checks = [
+        {"name": "VRAM Capacity Check", "ok": gpu["vram_gb"] >= 4, "warn": 0 < gpu["vram_gb"] < 4,
+         "status": "PASSED" if gpu["vram_gb"] >= 4 else ("LIMITED" if gpu["vram_gb"] else "CPU ONLY"),
+         "detail": f"{gpu['name']}: {gpu['vram_gb']} GB. 4 GB+ keeps True Sight under 5 s."},
+        {"name": "CPU Core Threads", "ok": threads >= 8, "warn": 4 <= threads < 8,
+         "status": "OPTIMIZED" if threads >= 8 else ("MINIMUM" if threads >= 4 else "TOO SLOW"),
+         "detail": f"{threads} threads ({cores} physical cores)."},
+        {"name": "System Memory", "ok": total_gb >= 15, "warn": 7.5 <= total_gb < 15,
+         "status": "RECOMMENDED" if total_gb >= 15 else ("MINIMUM" if total_gb >= 7.5 else "LOW"),
+         "detail": f"{total_gb:.1f} GB total, {free_gb:.1f} GB free."},
+        {"name": "Available Local Storage", "ok": disk.free / 1024 ** 3 >= 6, "warn": False,
+         "status": "VALID" if disk.free / 1024 ** 3 >= 6 else "LOW",
+         "detail": f"{disk.free / 1024 ** 3:.1f} GB free on {drive}"},
+        {"name": "Ollama Runtime", "ok": models is not None, "warn": models is None and bool(find_ollama_exe()),
+         "status": "ONLINE" if models is not None else "OFFLINE",
+         "detail": "Running on localhost:11434" if models is not None else
+         ("Installed but not running." if find_ollama_exe() else "Not installed (ollama.com)."),
+         "action": None if models is not None else ("start_ollama" if find_ollama_exe() else "get_ollama")},
+        {"name": f"AI Model ({DEFAULT_MODEL})", "ok": has_model(models, DEFAULT_MODEL), "warn": bool(models),
+         "status": "INSTALLED" if has_model(models, DEFAULT_MODEL) else "MISSING",
+         "detail": "2.0 GB on disk, ~2.9 GB loaded" if has_model(models, DEFAULT_MODEL) else
+         (f"Using {models[0]} for now." if models else "Download once (2.0 GB)."),
+         "action": None if has_model(models, DEFAULT_MODEL) or models is None else "pull_model"},
+    ]
+    try:
+        E.get_whisper_model()
+        checks.append({"name": "Faster-Whisper base", "ok": True, "warn": False, "status": "READY",
+                       "detail": "~145 MB, English and Urdu, runs offline (int8)."})
+    except Exception as e:
+        checks.append({"name": "Faster-Whisper base", "ok": False, "warn": False, "status": "MISSING", "detail": str(e)[:120]})
+    try:
+        import speech_recognition as sr
+        names = sr.Microphone.list_microphone_names()
+        checks.append({"name": "Microphone", "ok": bool(names), "warn": False, "status": "READY" if names else "NONE",
+                       "detail": f"{len(names)} audio devices detected" if names else "Type mode still works."})
+    except Exception as e:
+        checks.append({"name": "Microphone", "ok": False, "warn": False, "status": "ERROR", "detail": str(e)[:120]})
+    voices = sapi_voice_names().get("all", [])
+    checks.append({"name": "Windows SAPI5 Voices", "ok": bool(voices), "warn": False, "status": "READY" if voices else "NONE",
+                   "detail": ", ".join(v.replace("Microsoft ", "") for v in voices)[:120] or "No voices installed."})
+    checks.append({"name": "Windows.Media.Ocr", "ok": os.path.isfile(E.TRUE_SIGHT_OCR_SCRIPT), "warn": False,
+                   "status": "READY" if os.path.isfile(E.TRUE_SIGHT_OCR_SCRIPT) else "MISSING",
+                   "detail": "Built into Windows 10/11."})
+    brightness = chaos_tools.get_brightness()
+    return {"checks": checks,
+            "runtime": {"CPU": f"{threads} Threads ({cores} physical)",
+                        "RAM": f"{total_gb:.1f} GB Total ({free_gb:.1f} GB free)",
+                        "VRAM": f"{gpu['vram_gb']} GB" if gpu["vram_gb"] else "Shared / unknown",
+                        "GPU": gpu["name"],
+                        "Storage": f"{disk.free / 1024 ** 3:.1f} GB free / {disk.total / 1024 ** 3:.1f} GB",
+                        "OS": f"Windows {win} ({platform.architecture()[0]})",
+                        "Brightness": f"{brightness}%" if brightness is not None else "Not controllable",
+                        "Low-RAM model": "Installed" if any(m == E.LOW_RAM_MODEL for m in models or []) else "Not installed",
+                        "Target Model": E.ollama_model.upper()}}
 
 
-# ---------------------------------------------------------------- System check / first run
-class SetupScreen(Screen):
-    title, trace = "System check", "First-run setup · Ollama, AI model, speech model, microphone, voices"
+@app.get("/api/system_scan")
+async def api_system_scan():
+    return await asyncio.get_running_loop().run_in_executor(None, system_scan)
 
-    def __init__(self, app):
-        super().__init__(app)
-        label(self, "System check", 20, "bold").pack(anchor="w")
-        label(self, "CHAOS runs entirely on this PC. These parts must be in place; downloads happen only when you press a button.",
-              12, color=MUTE, wraplength=760).pack(anchor="w", pady=(2, 12))
-        self.card = Card(self)
-        self.card.pack(fill="x")
-        self.rows = {}
-        for key, name in [("ollama", "Ollama runtime"), ("model", f"AI model ({DEFAULT_MODEL}, 2.0 GB)"),
-                          ("whisper", "Speech model (Whisper base)"), ("mic", "Microphone"),
-                          ("voices", "Windows voices"), ("ocr", "Windows OCR (True Sight)")]:
-            r = ctk.CTkFrame(self.card, fg_color="transparent")
-            r.pack(fill="x", padx=16, pady=8)
-            dot = label(r, "●", 16, color=MUTE, width=24)
-            dot.pack(side="left")
-            label(r, name, 13, "bold", width=260).pack(side="left")
-            status = label(r, "Checking...", 12, color=MUTE)
-            status.pack(side="left", fill="x", expand=True)
-            act = ctk.CTkFrame(r, fg_color="transparent", width=1, height=1)
-            act.pack(side="right")
-            self.rows[key] = (dot, status, act)
-        self.pull_bar = ctk.CTkProgressBar(self.card, progress_color=ACCENT)
-        self.pull_bar.set(0)
-        bottom = ctk.CTkFrame(self, fg_color="transparent")
-        bottom.pack(fill="x", pady=14)
-        button(bottom, "Check again", self.run_checks, width=120).pack(side="left")
-        button(bottom, "Continue to CHAOS", self.finish, primary=True, width=180).pack(side="right")
-        self.pulling = False
 
-    def on_show(self):
-        self.run_checks()
-
-    def set_row(self, key, ok, text, actions=()):
-        dot, status, act = self.rows[key]
-        dot.configure(text_color=GOOD if ok is True else (WARN if ok is None else BAD))
-        status.configure(text=text)
-        for w in act.winfo_children():
-            w.destroy()
-        for name, cmd in actions:
-            button(act, name, cmd, primary=True, width=10).pack(side="left", padx=4)
-
-    def run_checks(self):
-        for k in self.rows:
-            self.set_row(k, None, "Checking...")
-        threading.Thread(target=self._checks, daemon=True).start()
-
-    def _checks(self):
-        res = {}
+@app.post("/api/ollama/start")
+def api_ollama_start():
+    def work():
+        clear_banner("ollama")
+        toast("Starting Ollama...")
         models = ollama_models()
-        if models is None and find_ollama_exe():
-            res["ollama"] = (None, "Installed but not running. Starting it...", ())
-            self.app.post("setup_rows", dict(res))
-            started = start_ollama()
-            models = ollama_models() if started else None
-        if models is not None:
-            res["ollama"] = (True, "Running on localhost:11434", ())
-            if has_model(models, DEFAULT_MODEL):
-                res["model"] = (True, "Installed", ())
-            elif models:
-                res["model"] = (None, f"Not installed. CHAOS will use {models[0]} for now.", (("Download", self.pull),))
-            else:
-                res["model"] = (False, "No AI model installed yet.", (("Download", self.pull),))
-        else:
-            exe = find_ollama_exe()
-            res["ollama"] = (False, "Installed but could not be started." if exe else "Not installed. Get it from ollama.com.",
-                             (("Start", self.run_checks),) if exe else (("Get Ollama", lambda: webbrowser.open("https://ollama.com/download")),))
-            res["model"] = (False, "Needs Ollama first.", ())
-        try:
-            E.get_whisper_model()
-            res["whisper"] = (True, "Ready", ())
-        except Exception as e:
-            res["whisper"] = (False, str(e)[:120], ())
-        try:
-            import speech_recognition as sr
-            names = sr.Microphone.list_microphone_names()
-            res["mic"] = (True, f"Ready ({len(names)} audio devices detected)", ()) if names else (False, "No microphone found. Type mode still works.", ())
-        except Exception as e:
-            res["mic"] = (False, f"Not available: {e}"[:120], ())
-        try:
-            import comtypes
-            import comtypes.client
-            comtypes.CoInitialize()
-            voices = [t.GetDescription() for t in comtypes.client.CreateObject("SAPI.SpVoice").GetVoices()]
-            res["voices"] = (True, ", ".join(v.split(" - ")[0].replace("Microsoft ", "") for v in voices)[:120], ()) if voices \
-                else (False, "No voices installed. Replies will be text only.", ())
-        except Exception as e:
-            res["voices"] = (False, f"Not available: {e}"[:120], ())
-        res["ocr"] = (True, "Built into Windows 10/11", ()) if os.path.isfile(E.TRUE_SIGHT_OCR_SCRIPT) \
-            else (False, "OCR helper script missing from the install.", ())
-        self.app.post("setup_rows", res)
-        if models is not None:
-            self.app.post("ollama_ok", models)
-
-    def show_rows(self, res):
-        for k, (ok, text, actions) in res.items():
-            self.set_row(k, ok, text, actions)
-
-    def pull(self):
-        if self.pulling:
-            return
-        self.pulling = True
-        self.pull_bar.pack(fill="x", padx=16, pady=(0, 14))
-        self.set_row("model", None, "Starting download...")
-        threading.Thread(target=self._pull, daemon=True).start()
-
-    def _pull(self):
-        try:
-            with E.requests.post(OLLAMA + "/api/pull", json={"name": DEFAULT_MODEL, "stream": True},
-                                 stream=True, timeout=(5, None)) as r:
-                for line in r.iter_lines():
-                    if not line:
-                        continue
-                    d = json.loads(line)
-                    if d.get("error"):
-                        raise RuntimeError(d["error"])
-                    total, done = d.get("total"), d.get("completed")
-                    frac = done / total if total and done else None
-                    text = d.get("status", "")
-                    if frac is not None:
-                        text = f"Downloading: {done / 1e9:.2f} of {total / 1e9:.2f} GB"
-                    self.app.post("pull_progress", (frac, text))
-            E.ollama_model = DEFAULT_MODEL
-            E.setting_set("ollama_model", DEFAULT_MODEL)
-            self.app.post("pull_progress", (1.0, "Installed"))
-            self.app.post("pull_done", True)
-            E.warmup_ollama()
-        except Exception as e:
-            self.app.post("pull_progress", (0, f"Download failed: {e}"[:140]))
-            self.app.post("pull_done", False)
-        finally:
-            self.pulling = False
-
-    def finish(self):
-        E.setting_set("setup_seen", True)
-        self.app.show("dashboard")
-
-
-# ---------------------------------------------------------------- main window
-class ChaosApp(ctk.CTk):
-    NAV = [("dashboard", "Dashboard", "Ctrl+1"), ("conversation", "Conversation", "Ctrl+2"),
-           ("truesight", "True Sight", "Ctrl+3"), ("productivity", "Productivity", "Ctrl+4"),
-           ("memory", "Memory", "Ctrl+5"), (None, "Device Owner", None),
-           ("settings", "Settings", "Ctrl+6"), ("performance", "Performance", "Ctrl+7"), (None, None, None),
-           ("setup", "System check", None)]
-
-    def __init__(self):
-        super().__init__(fg_color=BG)
-        self.title("CHAOS Control Panel")
-        self.geometry("1120x720")
-        self.minsize(960, 620)
-        try:
-            self.iconbitmap(resource("chaos_new.ico"))
-        except Exception:
-            pass
-        self.uiq = queue.Queue()
-        self.locked = False
-        self.current = None
-        self.last_activity = time.time()
-        self.toast_job = None
-
-        # Engine state restored from the database before anything is drawn
-        E.get_db()
-        E.load_preferences()
-        saved_model = E.setting_get("ollama_model")
-        if saved_model:
-            E.ollama_model = saved_model
-        self.engine = EngineBridge(self)
-
-        self._build_bar()
-        self.body_host = ctk.CTkFrame(self, fg_color=WIN, corner_radius=0)
-        self.body_host.pack(fill="both", expand=True)
-        self.body = ctk.CTkFrame(self.body_host, fg_color="transparent")
-        self.body.pack(fill="both", expand=True)
-        self._build_rail()
-        right = ctk.CTkFrame(self.body, fg_color="transparent")
-        right.pack(side="left", fill="both", expand=True)
-        self.banner_area = ctk.CTkFrame(right, fg_color="transparent", height=0)
-        self.banner_area.pack(fill="x", padx=22, pady=(14, 0))
-        self.content = ctk.CTkFrame(right, fg_color="transparent")
-        self.content.pack(fill="both", expand=True, padx=22, pady=(8, 18))
-        self.toast_lbl = ctk.CTkLabel(self, text="", fg_color=INK, text_color=WIN, corner_radius=8, font=F(12))
-        self.banners = {}
-
-        self.screens = {"dashboard": DashboardScreen(self), "conversation": ConversationScreen(self),
-                        "truesight": TrueSightScreen(self), "productivity": ProductivityScreen(self),
-                        "memory": MemoryScreen(self), "settings": SettingsScreen(self),
-                        "performance": PerformanceScreen(self), "setup": SetupScreen(self)}
-        self.unlock_screen = UnlockScreen(self)
-
-        for i, key in enumerate(["dashboard", "conversation", "truesight", "productivity", "memory", "settings", "performance"], 1):
-            self.bind_all(f"<Control-Key-{i}>", lambda e, k=key: None if self.locked else self.show(k))
-        for seq in ("<Any-KeyPress>", "<Motion>", "<Button>"):
-            self.bind_all(seq, self._activity, add="+")
-        self.protocol("WM_DELETE_WINDOW", self.shutdown)
-        self._register_hotkey()
-
-        self.set_listening(not E.type_input_mode, announce=False)
-        if E.setting_get("pin_hash"):
-            self.lock()
-        else:
-            self.show("dashboard" if E.setting_get("setup_seen") else "setup")
-        threading.Thread(target=self._boot, daemon=True, name="chaos-boot").start()
-        self.after(100, self._poll)
-        self.after(500, self._tick)
-        self.after(5000, self._slow_tick)
-
-    # ---------- chrome
-    def chip(self, master, text):
-        return ctk.CTkLabel(master, text=text, fg_color=PANEL, corner_radius=11, text_color=INK, font=F(12),
-                            height=24, padx=10)
-
-    def _build_bar(self):
-        bar = ctk.CTkFrame(self, fg_color=WIN, corner_radius=0, height=52, border_width=0)
-        bar.pack(fill="x")
-        ctk.CTkFrame(self, fg_color=LINE, height=1, corner_radius=0).pack(fill="x")
-        label(bar, "CHAOS Control Panel", 15, "bold").pack(side="left", padx=18, pady=12)
-        self.trace_lbl = label(bar, "", 11, color=MUTE)
-        self.trace_lbl.pack(side="left", padx=4)
-        self.mic_btn = ctk.CTkButton(bar, text="🎤", width=36, height=36, corner_radius=18, font=F(15),
-                                     command=lambda: self.set_listening(not self.engine.listening),
-                                     fg_color=PANEL, hover_color=ACCENT_SOFT, border_width=1, border_color=LINE,
-                                     text_color=INK)
-        self.mic_btn.pack(side="right", padx=(6, 16))
-        self.model_chip = self.chip(bar, "AI: starting")
-        self.model_chip.pack(side="right", padx=4)
-        self.mic_chip = self.chip(bar, "Mic off")
-        self.mic_chip.pack(side="right", padx=4)
-        self.offline_chip = self.chip(bar, "● Offline")
-        self.offline_chip.configure(text_color=GOOD)
-        self.offline_chip.pack(side="right", padx=4)
-
-    def _build_rail(self):
-        rail = ctk.CTkFrame(self.body, fg_color="transparent", width=200)
-        rail.pack(side="left", fill="y", padx=(10, 0), pady=12)
-        ctk.CTkFrame(self.body, fg_color=LINE, width=1, corner_radius=0).pack(side="left", fill="y", padx=(10, 0))
-        self.nav_btns = {}
-        for key, text, kbd in self.NAV:
-            if key is None:
-                if text:
-                    label(rail, text, 11, color=MUTE).pack(fill="x", padx=12, pady=(14, 2))
-                else:
-                    ctk.CTkFrame(rail, fg_color=LINE, height=1).pack(fill="x", padx=8, pady=10)
-                continue
-            b = ctk.CTkButton(rail, text=f"{text}", anchor="w", width=180, height=34, corner_radius=8,
-                              fg_color="transparent", hover_color=PANEL, text_color=INK, font=F(13),
-                              border_width=1, border_color=WIN, command=lambda k=key: self.show(k))
-            b.pack(pady=1)
-            self.nav_btns[key] = b
-        ctk.CTkFrame(rail, fg_color=LINE, height=1).pack(fill="x", padx=8, pady=10)
-        ctk.CTkButton(rail, text="Lock now", anchor="w", width=180, height=34, corner_radius=8, fg_color="transparent",
-                      hover_color=PANEL, text_color=INK, font=F(13), command=self.lock_now).pack()
-
-    def update_bar(self):
-        lst = self.engine.listening
-        if not self.engine.mic_ok:
-            self.mic_chip.configure(text="● No mic", text_color=BAD)
-        else:
-            self.mic_chip.configure(text="● Listening" if lst else "● Mic off", text_color=GOOD if lst else MUTE)
-        self.mic_btn.configure(fg_color=ACCENT_SOFT if lst else PANEL, border_color=ACCENT if lst else LINE)
-        name = E.ollama_model.split(":")[0] if E.ollama_enabled else "AI brain off"
-        self.model_chip.configure(text=f"● {name}", text_color=GOOD if self.ollama_ok else BAD)
-
-    ollama_ok = False
-
-    # ---------- navigation
-    def show(self, key):
-        if self.locked:
-            return
-        for s in self.screens.values():
-            s.pack_forget()
-        scr = self.screens[key]
-        scr.pack(fill="both", expand=True)
-        self.current = key
-        for k, b in self.nav_btns.items():
-            b.configure(fg_color=ACCENT_SOFT if k == key else "transparent",
-                        border_color=ACCENT if k == key else WIN, font=F(13, "bold" if k == key else "normal"))
-        self.trace_lbl.configure(text=f"·  {scr.trace}")
-        scr.on_show()
-        scr.refresh()
-
-    def lock(self):
-        self.locked = True
-        self.engine.locked = True
-        self.body.pack_forget()
-        self.unlock_screen.pack(fill="both", expand=True)
-        self.unlock_screen.on_show()
-        self.trace_lbl.configure(text="·  S1 · US-18, UC-11")
-
-    def lock_now(self):
-        if E.setting_get("pin_hash"):
-            self.lock()
-        else:
-            self.toast("Set a PIN in Settings first")
-            self.show("settings")
-
-    def unlock(self):
-        self.locked = False
-        self.engine.locked = False
-        self.last_activity = time.time()
-        self.unlock_screen.pack_forget()
-        self.body.pack(fill="both", expand=True)
-        self.show(self.current or ("dashboard" if E.setting_get("setup_seen") else "setup"))
-
-    def _activity(self, _event=None):
-        self.last_activity = time.time()
-
-    # ---------- shared helpers used by screens
-    def post(self, kind, data):
-        self.uiq.put((kind, data))
-
-    def toast(self, text):
-        self.toast_lbl.configure(text=f"  {text}  ")
-        self.toast_lbl.place(relx=0.5, rely=0.96, anchor="s")
-        if self.toast_job:
-            self.after_cancel(self.toast_job)
-        self.toast_job = self.after(3200, self.toast_lbl.place_forget)
-
-    def todo_checkbox(self, master, index, todo):
-        def toggle(i=index):
-            todos = E.load_todos()
-            if i < len(todos):
-                todos[i]["done"] = not todos[i].get("done")
-                E.save_todos(todos)
-            self.refresh_all()
-        cb = ctk.CTkCheckBox(master, text=f"{index + 1}  {todo['task']}", command=toggle, font=F(13),
-                             text_color=MUTE if todo.get("done") else INK, fg_color=ACCENT, border_color=LINE,
-                             checkbox_width=18, checkbox_height=18)
-        cb.select() if todo.get("done") else cb.deselect()
-        return cb
-
-    def upcoming_reminders(self):
-        now = datetime.datetime.now().isoformat()
-        return sorted([r for r in E.load_reminders() if r.get("time", "") > now], key=lambda r: r["time"])
-
-    def pomo_state(self):
-        if not E.pomodoro_active:
-            return 0, 0, "Not running"
-        work, brk = E.pomodoro_work_minutes * 60, E.pomodoro_break_minutes * 60
-        el = time.time() - E.pomodoro_started_at
-        if el < work:
-            return work - el, (work - el) / work, "Focus"
-        return max(0, work + brk - el), max(0, work + brk - el) / brk, "Break"
-
-    def pomo_text(self):
-        left, _, phase = self.pomo_state()
-        return f"{fmt_mmss(left)} left · {phase.lower()}" if E.pomodoro_active else "Not running"
-
-    def refresh_all(self):
-        if self.current and not self.locked:
-            self.screens[self.current].refresh()
-        self.screens["dashboard"].refresh()
-
-    def set_listening(self, on, announce=True):
-        if on and not self.engine.mic_ok:
-            self.engine.mic_ok = True  # try again; the voice loop reports if it still fails
-        self.engine.listening = on
-        E.type_input_mode = not on
-        E.save_preferences()
-        self.update_bar()
-        if announce:
-            self.toast("Voice mode: listening" if on else "Type mode: microphone off")
-        self.refresh_all()
-
-    def withdraw_for_capture(self):
-        self.withdraw()
-
-    def user_said(self, text):
-        self.screens["conversation"].bubble(text, True)
-        self.screens["dashboard"].last_you.configure(text=f"You: {text}")
-
-    def handle_ui_command(self, text):
-        """Commands about the window itself, mirroring CHAOS's console main loop."""
-        q = text.lower()
-        if q in ("menu", "settings", "open menu", "show menu", "settings menu"):
-            self.show("settings")
-            return True
-        if any(x in q for x in ["type mode", "typing mode", "keyboard mode", "text input"]):
-            self.set_listening(False)
-            return True
-        if any(x in q for x in ["voice mode", "speaking mode", "speech mode", "talk mode"]):
-            self.set_listening(True)
-            return True
-        return False
-
-    # ---------- banners (S9)
-    def banner(self, kind, text, tone="bad", actions=()):
-        self.clear_banner(kind)
-        fg, border = {"bad": (BAD_SOFT, BAD), "warn": (WARN_SOFT, WARN), "info": (INFO_SOFT, ACCENT)}[tone]
-        f = ctk.CTkFrame(self.banner_area, fg_color=fg, border_width=1, border_color=border, corner_radius=8)
-        f.pack(fill="x", pady=(0, 6))
-        label(f, text, 13, wraplength=760).pack(side="left", padx=14, pady=10, fill="x", expand=True)
-        link(f, "Dismiss", lambda: self.clear_banner(kind)).pack(side="right", padx=8)
-        for name, cmd in reversed(actions):
-            button(f, name, cmd, primary=True, width=10).pack(side="right", padx=4, pady=8)
-        self.banners[kind] = f
-
-    def clear_banner(self, kind):
-        f = self.banners.pop(kind, None)
-        if f:
-            f.destroy()
-
-    # ---------- background start-up
-    def _boot(self):
-        print("[CHAOS] Starting engine...")
-        models = ollama_models()
-        if models is None and find_ollama_exe():
-            print("[CHAOS] Ollama installed but not running; starting it")
+        if models is None:
             start_ollama()
             models = ollama_models()
         if models is None:
-            self.post("ollama_down", None)
+            ollama_down()
         else:
-            self.post("ollama_ok", models)
-            if not has_model(models, E.ollama_model.split(":")[0]):
-                E.resolve_ollama_model()
+            ollama_ok(models)
             if models:
-                E.warmup_ollama()
-            else:
-                self.post("no_model", None)
-        try:
-            E.get_whisper_model()
-        except Exception as e:
-            print(f"[Warning] {e}")
-        try:
-            import speech_recognition as sr
-            if sr.Microphone.list_microphone_names():
-                E.calibrate_microphone()
-            else:
-                self.post("nomic", "No microphone found")
-        except Exception as e:
-            self.post("nomic", str(e))
-        self._rearm_reminders()
-        E.report_memory_usage()
-        self.post("booted", None)
+                E.resolve_ollama_model()
+                toast("Ollama is running")
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True}
 
-    def _rearm_reminders(self):
-        now = datetime.datetime.now()
-        for r in E.load_reminders():
+
+@app.post("/api/ollama/pull")
+async def api_ollama_pull(request: Request):
+    body = await request.json()
+    name = body.get("name") if body.get("name") in ("llama3.2", "llama3.2:1b", "llama3.2:3b") else DEFAULT_MODEL
+    if S.pulling:
+        return {"ok": False, "error": "A download is already running."}
+    S.pulling = True
+    threading.Thread(target=pull_worker, args=(name,), daemon=True).start()
+    return {"ok": True}
+
+
+def pull_worker(name):
+    try:
+        with E.requests.post(OLLAMA + "/api/pull", json={"name": name, "stream": True}, stream=True,
+                             timeout=(5, None)) as r:
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                d = json.loads(line)
+                if d.get("error"):
+                    raise RuntimeError(d["error"])
+                total, done = d.get("total"), d.get("completed")
+                frac = done / total if total and done else None
+                text = d.get("status", "")
+                if frac is not None:
+                    text = f"Downloading {name}: {done / 1e9:.2f} of {total / 1e9:.2f} GB"
+                hub.post("pull", {"frac": frac, "text": text, "done": False})
+        E.ollama_model = name
+        E.setting_set("ollama_model", name)
+        models = ollama_models() or [name]
+        ollama_ok(models)
+        clear_banner("model")
+        hub.post("pull", {"frac": 1, "text": f"{name} installed", "done": True, "ok": True})
+        E.warmup_ollama()
+    except Exception as e:
+        hub.post("pull", {"frac": 0, "text": f"Download failed: {e}"[:160], "done": True, "ok": False})
+    finally:
+        S.pulling = False
+
+
+# ---------------------------------------------------------------- server + window
+def pick_port():
+    for port in [PREFERRED_PORT] + list(range(8001, 8020)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
-                due = datetime.datetime.fromisoformat(r["time"])
-            except (KeyError, ValueError):
+                s.bind((HOST, port))
+                return port
+            except OSError:
                 continue
-            if due > now:
-                delay = (due - now).total_seconds()
-                threading.Timer(delay, lambda m=r["message"]: E.speak(f"Reminder: {m}", force_voice=True)).start()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((HOST, 0))
+        return s.getsockname()[1]
 
-    def _register_hotkey(self):
-        try:
-            import keyboard
-            keyboard.add_hotkey("win+shift+c", lambda: self.post("hotkey", None))
-            print("[Global hotkey registered: Win+Shift+C]")
-        except Exception as e:
-            print(f"[Hotkey not available: {e}]")
 
-    # ---------- event pump
-    def _poll(self):
-        try:
-            while True:
-                kind, data = self.uiq.get_nowait()
-                self._handle(kind, data)
-        except queue.Empty:
-            pass
-        self.after(100, self._poll)
+def find_edge():
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        if base:
+            p = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+            if os.path.isfile(p):
+                return p
+    return shutil.which("msedge")
 
-    def _handle(self, kind, data):
-        conv, dash = self.screens["conversation"], self.screens["dashboard"]
-        if kind == "reply":
-            text, elapsed = data
-            conv.bubble(text, False, meta=f"{elapsed:.1f} s" if elapsed is not None else None)
-            dash.last_chaos.configure(text=f"CHAOS: {text}")
-            if text == E.OFFLINE_BLOCK_MESSAGE:
-                self.banner("offline", "That needs the internet. Offline mode is on, so CHAOS did not connect and nothing was sent.",
-                            tone="info")
-                self.after(9000, lambda: self.clear_banner("offline"))
-            if "Ollama is not running" in text or "Ollama chal nahi raha" in text:
-                self._handle("ollama_down", None)
-            if text.startswith("Heads up!"):
-                self.screens["truesight"].alert.configure(text=f"{time.strftime('%H:%M')}  {text}", text_color=INK)
-        elif kind == "heard":
-            self.user_said(data[0])
-            self.last_activity = time.time()
-        elif kind == "busy":
-            if not data:
-                self.refresh_all()
-        elif kind == "voice_state":
-            pass
-        elif kind == "nomic":
-            self.engine.mic_ok = False
-            self.update_bar()
-            self.banner("mic", "No microphone found. CHAOS can't hear you right now. Plug in a microphone, or type instead.",
-                        tone="warn", actions=[("Switch to type mode", lambda: (self.set_listening(False), self.clear_banner("mic"),
-                                                                                self.show("conversation")))])
-        elif kind == "ollama_down":
-            self.ollama_ok = False
-            self.update_bar()
-            exe = find_ollama_exe()
-            self.banner("ollama", "AI brain unavailable: Ollama is not running on this PC. Commands still work; questions and True Sight need it.",
-                        actions=[("Start Ollama", self._retry_ollama)] if exe else
-                        [("Get Ollama", lambda: webbrowser.open("https://ollama.com/download")), ("Retry", self._retry_ollama)])
-        elif kind == "ollama_ok":
-            self.ollama_ok = True
-            self.clear_banner("ollama")
-            self.update_bar()
-        elif kind == "no_model":
-            self.banner("model", "No AI model is installed yet. Download Llama 3.2 (2.0 GB) once to enable answers and True Sight.",
-                        tone="warn", actions=[("Open system check", lambda: self.show("setup"))])
-        elif kind == "hotkey":
-            self.deiconify()
-            self.lift()
-            if not self.locked:
-                self.set_listening(not self.engine.listening)
-        elif kind == "exit":
-            self.after(1500, self.shutdown)
-        elif kind == "restore_window":
-            self.deiconify()
-            self.lift()
-        elif kind == "scan_stage":
-            self.screens["truesight"].answer.configure(text=data)
-        elif kind == "scan_done":
-            self.screens["truesight"].done(*data)
-        elif kind == "setup_rows":
-            self.screens["setup"].show_rows(data)
-        elif kind == "pull_progress":
-            frac, text = data
-            s = self.screens["setup"]
-            if frac is not None:
-                s.pull_bar.set(frac)
-            s.set_row("model", True if frac == 1.0 else None, text)
-        elif kind == "pull_done":
-            if data:
-                self.clear_banner("model")
-                self.toast("Llama 3.2 installed")
-                self.update_bar()
-        elif kind == "booted":
-            self.update_bar()
-            self.refresh_all()
 
-    def _retry_ollama(self):
-        self.clear_banner("ollama")
-        self.toast("Checking Ollama...")
+def open_window(url):
+    """Show the interface in its own app window (no tabs or address bar)."""
+    edge = find_edge()
+    if edge:
+        profile = os.path.join(E.APP_DIR, "window")
+        args = [edge, f"--app={url}", f"--user-data-dir={profile}", "--window-size=1280,820",
+                "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
+                "--disable-features=Translate,msEdgeSidebarV2", "--disable-background-mode"]
+        return subprocess.Popen(args, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    webbrowser.open(url)
+    return None
 
-        def work():
-            models = ollama_models()
-            if models is None:
-                start_ollama()
-                models = ollama_models()
-            if models is None:
-                self.post("ollama_down", None)
-            else:
-                self.post("ollama_ok", models)
-                if not models:
-                    self.post("no_model", None)
-                else:
-                    E.resolve_ollama_model()
-        threading.Thread(target=work, daemon=True).start()
 
-    def _tick(self):
-        self.screens["dashboard"].tick()
-        if self.current == "productivity":
-            self.screens["productivity"].tick()
-        mins = E.setting_get("auto_lock_minutes", 15)
-        if (not self.locked and mins and E.setting_get("pin_hash")
-                and time.time() - self.last_activity > mins * 60):
-            self.lock()
-        self.after(150, self._tick)
+def existing_session():
+    """If CHAOS is already running, return its address so we just open another window."""
+    try:
+        with open(SESSION_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        r = E.requests.get(f"http://{HOST}:{d['port']}/healthz", timeout=1.5)
+        if r.ok and r.json().get("app") == "chaos":
+            return d
+    except Exception:
+        pass
+    return None
 
-    def _slow_tick(self):
-        if self.current == "performance" and not self.locked:
-            self.screens["performance"].refresh()
-        if self.current == "dashboard" and not self.locked:
-            self.screens["dashboard"].refresh()
-        self.after(5000, self._slow_tick)
 
-    def shutdown(self):
-        self.engine.running = False
-        try:
-            E.stop_pomodoro()
-            E.stop_screen_watcher()
-            import keyboard
-            keyboard.unhook_all()
-        except Exception:
-            pass
-        try:
-            self.destroy()
-        finally:
-            os._exit(0)
+_server = None
+
+
+def shutdown():
+    try:
+        engine.running = False
+        gestures.stop()
+        E.stop_pomodoro()
+        E.stop_screen_watcher()
+        import keyboard
+        keyboard.unhook_all()
+    except Exception:
+        pass
+    try:
+        os.remove(SESSION_FILE)
+    except OSError:
+        pass
+    os._exit(0)
 
 
 def main():
-    app = ChaosApp()
-    app.mainloop()
+    global PORT, engine, _server
+    other = existing_session()
+    if other:
+        open_window(f"http://{HOST}:{other['port']}/#t={other['token']}")
+        return
+
+    E.get_db()
+    E.load_preferences()
+    saved_model = E.setting_get("ollama_model")
+    if saved_model:
+        E.ollama_model = saved_model
+    E.ui_hook = on_engine_request
+    E.internet_prompt = internet_gate.ask
+    engine = EngineBridge()
+    engine.listening = not E.type_input_mode
+    if E.setting_get("pin_hash"):
+        S.locked = True
+        engine.locked = True
+
+    PORT = pick_port()
+    config = uvicorn.Config(app, host=HOST, port=PORT, log_level="warning", access_log=False, ws="websockets",
+                            log_config=None)
+    _server = uvicorn.Server(config)
+    threading.Thread(target=_server.run, daemon=True, name="chaos-server").start()
+    for _ in range(100):
+        if _server.started:
+            break
+        time.sleep(0.05)
+    print(f"[CHAOS] Interface on http://{HOST}:{PORT} (localhost only)")
+    try:
+        with open(SESSION_FILE, "w", encoding="utf-8") as f:
+            json.dump({"port": PORT, "token": TOKEN, "pid": os.getpid()}, f)
+    except OSError:
+        pass
+
+    threading.Thread(target=boot, daemon=True, name="chaos-boot").start()
+    threading.Thread(target=stats_loop, daemon=True, name="chaos-stats").start()
+    register_hotkey()
+    if os.environ.get("CHAOS_NO_WINDOW"):  # development: open the printed address in any browser
+        print(f"[CHAOS] Open http://{HOST}:{PORT}/#t={TOKEN}")
+    else:
+        open_window(f"http://{HOST}:{PORT}/#t={TOKEN}")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        shutdown()
 
 
 if __name__ == "__main__":

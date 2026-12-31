@@ -19,17 +19,20 @@ os.makedirs(staging, exist_ok=True)
 for f in ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt"):
     shutil.copyfile(os.path.realpath(os.path.join(whisper_dir, f)), os.path.join(staging, f))
 
-datas = [("true_sight_ocr.ps1", "."), ("chaos_new.ico", "."), (staging, "models/faster-whisper-base")]
-datas += collect_data_files("customtkinter")
+datas = [("true_sight_ocr.ps1", "."), ("chaos_new.ico", "."), (staging, "models/faster-whisper-base"),
+         ("web", "web")]                         # the interface (Deliverable 4 screens)
 datas += collect_data_files("faster_whisper")      # Silero VAD model
 binaries = collect_dynamic_libs("ctranslate2")
 hiddenimports = (["pyttsx3.drivers", "pyttsx3.drivers.sapi5", "comtypes.stream", "pycaw.pycaw", "psutil"]
-                 + collect_submodules("comtypes.gen"))
+                 + collect_submodules("comtypes.gen")
+                 + collect_submodules("uvicorn") + collect_submodules("websockets")
+                 + ["edge_tts", "cryptography.fernet", "gesture_actions"])
 
 # Large packages installed on the dev PC that CHAOS never imports
 excludes = ["torch", "torchvision", "torchaudio", "facenet_pytorch", "tensorflow", "keras", "jax",
             "matplotlib", "pandas", "scipy", "sklearn", "IPython", "notebook", "jupyter",
-            "PyQt5", "PyQt6", "PySide2", "PySide6", "transformers", "huggingface_hub.inference"]
+            "PyQt5", "PyQt6", "PySide2", "PySide6", "transformers", "huggingface_hub.inference",
+            "customtkinter"]
 
 a = Analysis(
     ["chaos_app.py"],

@@ -18,19 +18,20 @@ how they function to enhance your daily workflow.
 0. PRIVACY, SECURITY & OFFLINE OPERATION
 ================================================================================
 
-CHAOS runs entirely on your own PC. Nothing you say, type or show on screen is
-sent over the internet.
+CHAOS runs on your own PC. Nothing you say, type or show on screen is sent over
+the internet unless you allow it.
 
 *   **Speech recognition:** faster-whisper ("base" model, ~145 MB) on your CPU.
 *   **Voice output:** the Windows voices installed on your PC (SAPI).
 *   **AI brain:** Ollama on localhost (e.g. llama3.2 3B, or llama3 8B).
 *   **True Sight:** Windows' built-in OCR engine plus the local AI brain.
-*   **Memory:** one local database file, chaos_data.db, next to CHAOS.py.
+*   **Memory:** one local database file, chaos_vault.db, next to CHAOS.py.
 
-OFFLINE MODE is on by default (OFFLINE_MODE = True at the top of CHAOS.py).
+INTERNET ACCESS is off by default (Settings, Search). CHAOS asks before each
+request that needs the web: stay offline, allow once, or switch it on.
 Features that can only work online - weather, news, Wikipedia, web search,
 opening YouTube/Google, WhatsApp Web, the speed test and the public IP lookup -
-reply "That needs the internet..." instead of connecting.
+ask for permission before they connect.
 
 FIRST-TIME SETUP (needs internet once)
 --------------------------------------
@@ -147,7 +148,7 @@ knowledge queries, coding questions, and creative writing tasks.
 CONTEXT AWARENESS
 -----------------
 CHAOS remembers the last few exchanges with the AI brain, allowing for natural
-follow-up questions. This context is saved in chaos_data.db, so after a restart
+follow-up questions. This context is saved in chaos_vault.db, so after a restart
 CHAOS picks up where you left off.
 *   **Example:** 
     User: "Who directed Inception?"
@@ -201,13 +202,13 @@ CHAOS can read your system's vital signs.
 
 NETWORK TOOLS
 -------------
-*   **Command:** "Internet speed test" - Runs a download test (disabled in offline mode).
+*   **Command:** "Internet speed test" - Runs a download test (asks first while internet access is off).
 *   **Command:** "My IP address" - Your local network IP (plus your public IP when offline mode is off).
 
 CLEANUP
 -------
-*   **Command:** "Empty recycle bin" - Permanently deletes files in the trash.
-*   **Command:** "Clear temp files" - Scans your Windows Temp folders and removes unnecessary temporary files to free up space.
+*   **Command:** "Empty recycle bin" - Permanently deletes files in the trash. Asks "yes or no" first.
+*   **Command:** "Clear temp files" - Scans your Windows Temp folders and removes temporary files older than a day. Asks "yes or no" first.
 
 DISPLAY SETTINGS
 ----------------
@@ -250,7 +251,8 @@ CHAOS aims to keep you focused and organized.
 FOCUS TIMER (POMODORO)
 ----------------------
 Initiates a standard 25-minute focus session followed by a 5-minute break suggestion.
-*   **Command:** "Start Pomodoro".
+*   **Command:** "Start Pomodoro", "Pause Pomodoro", "Resume Pomodoro", "Stop Pomodoro".
+*   **Command:** "Start a Pomodoro and add a high-priority task Finish the report".
 
 REMINDERS & TODOS
 -----------------
@@ -271,7 +273,7 @@ MEMORY SYSTEM
 -------------
 Everything CHAOS remembers - conversations, notes, facts, tasks, reminders,
 habits and your preferences (voice, input mode, Urdu mode, AI on/off) - is
-stored in one local database, chaos_data.db. It is saved after every command,
+stored in one local database, chaos_vault.db. It is saved after every command,
 so nothing is lost if the PC shuts down unexpectedly. Menu options 7 and 8 view
 and clear the conversation history.
 
